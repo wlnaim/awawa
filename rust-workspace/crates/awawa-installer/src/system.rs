@@ -578,6 +578,7 @@ mod tests {
             unattended,
             autostart: false,
             public_relay: "192.168.1.20:4433".into(),
+            external_relay_pin: None,
             connection_file: r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into(),
         }
     }
@@ -714,6 +715,72 @@ mod tests {
                 .iter()
                 .any(|c| { c.contains(r#"program="C:\Program Files\Awawa\awawa-relay.exe""#) })
         );
+    }
+
+    #[test]
+    fn host_con_relay_publico_no_instala_relay_y_el_rrs_lleva_su_pin() {
+        let layout = Layout::for_tests();
+        let pin = layout.operator_conn_dir().join("host-relay-cert.der");
+        for unattended in [false, true] {
+            let opts = HostOptions {
+                public_relay: "203.0.113.10:4433".into(),
+                external_relay_pin: Some(sample_pin()),
+                ..host_opts(unattended)
+            };
+            let plan = host_plan(&layout, &opts).unwrap();
+            // Reconfiguracion: habia un relay local instalado, con su carpeta de datos.
+            let mut sys = fake_with_relay(&layout);
+            sys.relay_cert = None;
+            sys.files
+                .insert(layout.exe("awawa-relay.exe"), b"MZ".to_vec());
+            sys.files.insert(layout.relay_cert(), sample_pin());
+            let (result, lines) = run(&plan, &mut sys, &secrets());
+            let outcome = result.unwrap();
+
+            assert!(
+                !sys.calls
+                    .iter()
+                    .any(|c| c.starts_with("create_relay_data_dir"))
+            );
+            assert!(!sys.calls.iter().any(|c| c == "payload awawa-relay.exe"));
+            assert!(!lines.iter().any(|l| l.contains("Esperar")));
+            assert!(
+                !sys.calls
+                    .iter()
+                    .any(|c| c.contains("add rule") || c.contains("/Create"))
+            );
+            assert!(
+                sys.calls
+                    .iter()
+                    .any(|c| c.contains(r"/Delete /TN Awawa\Relay /F"))
+            );
+            assert!(
+                sys.calls
+                    .iter()
+                    .any(|c| c.contains("delete rule name=Awawa-Relay-UDP-4433"))
+            );
+            // El relay local se retira, pero sus datos se conservan.
+            assert!(!sys.files.contains_key(&layout.exe("awawa-relay.exe")));
+            assert!(sys.files.contains_key(&layout.relay_cert()));
+            // El pin va a conexion\ y los accesos directos lo usan junto con la direccion externa.
+            assert_eq!(sys.files.get(&pin), Some(&sample_pin()));
+            assert!(sys.calls.iter().any(|c| c.starts_with("shortcut")
+                && c.contains(r#"--relay 203.0.113.10:4433 --relay-pin "C:\Program Files\Awawa\conexion\host-relay-cert.der""#)));
+            assert_eq!(
+                sys.calls
+                    .iter()
+                    .any(|c| c.contains("awawa-service.exe\" install --relay 203.0.113.10:4433")),
+                unattended
+            );
+            // El .rrs lleva la direccion externa y el pin de conexion\.
+            let parsed =
+                ConnectionInfo::parse(sys.files.get(&opts.connection_file).unwrap()).unwrap();
+            assert_eq!(parsed.relay_addr, "203.0.113.10:4433");
+            assert_eq!(parsed.relay_pin, sample_pin());
+            assert_eq!(parsed.host.is_some(), unattended);
+            assert_eq!(outcome.connection, Some(parsed));
+            assert_no_password(&sys, &lines, &plan);
+        }
     }
 
     #[test]

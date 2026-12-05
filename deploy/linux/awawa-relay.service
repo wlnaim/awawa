@@ -1,0 +1,60 @@
+# Unidad systemd del relay publico de Awawa (QUIC, UDP 4433).
+#
+# Instalacion (ver docs/relay-publico.md):
+#   sudo install -m 0755 awawa-relay /usr/local/bin/awawa-relay
+#   sudo install -m 0644 awawa-relay.service /etc/systemd/system/awawa-relay.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now awawa-relay
+#
+# La identidad (relay-cert.der y relay-key.der) vive en el StateDirectory. Con DynamicUser=yes systemd
+# lo crea en /var/lib/private/awawa-relay (carpeta de root, 0700) y lo enlaza como /var/lib/awawa-relay.
+# Si el relay encuentra relay-key.der con permisos de grupo/otros se niega a arrancar (falla cerrado):
+# el reinicio esta acotado por StartLimitIntervalSec/StartLimitBurst para no ciclar.
+
+[Unit]
+Description=Awawa relay publico (QUIC, UDP 4433)
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=awawa-relay
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/bin/awawa-relay --dir /var/lib/awawa-relay
+# El binario solo atiende Ctrl+C (SIGINT) para cerrar de forma ordenada; systemd manda SIGTERM por defecto.
+KillSignal=SIGINT
+Restart=on-failure
+RestartSec=5
+
+# Endurecimiento.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Sin capacidades: el puerto por defecto (4433) es mayor que 1024. Con CapabilityBoundingSet= vacio el
+# relay NO puede abrir puertos menores de 1024 (--bind ...:443 fallaria); si se necesitara, habria que
+# conceder CAP_NET_BIND_SERVICE en CapabilityBoundingSet= y AmbientCapabilities=.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

@@ -5,8 +5,9 @@
 //! En `--dir` (por defecto la carpeta actual) busca `relay-cert.der` y `relay-key.der`. Si ninguno
 //! existe, genera una identidad nueva y la guarda; `relay-cert.der` es el material publico que se
 //! fija en los clientes. `relay-key.der` es secreto: se escribe de forma atomica con una DACL que solo
-//! concede acceso al usuario que ejecuta el relay, a SYSTEM y a Administradores, y al arrancar se
-//! rechaza una clave existente con permisos mas amplios (ver `keyfile`). No se instala como servicio.
+//! concede acceso al usuario que ejecuta el relay, a SYSTEM y a Administradores (Windows) o con modo
+//! 0600 (unix), y al arrancar se rechaza una clave existente con permisos mas amplios (ver `keyfile`).
+//! No se instala como servicio; en Linux se ejecuta bajo systemd (`deploy/linux/awawa-relay.service`).
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -109,7 +110,7 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use awawa_protocol::SessionId;
@@ -122,6 +123,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let created = load_or_create_identity(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(KEY_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "la clave nace 0600");
+        }
         let pin = created.pin();
         let reloaded = load_or_create_identity(&dir).unwrap();
         assert_eq!(reloaded.cert_der(), created.cert_der());
@@ -166,7 +176,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let identity = RelayIdentity::generate().unwrap();
         std::fs::write(dir.join(CERT_FILE), identity.cert_der()).unwrap();
-        std::fs::write(dir.join(KEY_FILE), identity.key_pkcs8_der()).unwrap(); // DACL heredada
+        std::fs::write(dir.join(KEY_FILE), identity.key_pkcs8_der()).unwrap(); // Windows: DACL heredada
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Fija el modo para no depender del umask.
+            let wide = std::fs::Permissions::from_mode(0o644);
+            std::fs::set_permissions(dir.join(KEY_FILE), wide).unwrap();
+        }
         let err = load_or_create_identity(&dir).unwrap_err();
         assert!(err.contains("permisos inseguros"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);

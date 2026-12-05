@@ -80,6 +80,11 @@ struct InstallerApp {
     autostart: bool,
     ips: Vec<String>,
     relay_host: String,
+    // Relay publico (servidor externo) del rol Host
+    relay_external: bool,
+    ext_relay: String,
+    ext_pin_path: String,
+    ext_info: Option<ConnectionInfo>,
     out_path: String,
     password: String,
     confirm: String,
@@ -124,6 +129,10 @@ impl InstallerApp {
             autostart: false,
             relay_host: ips.first().cloned().unwrap_or_default(),
             ips,
+            relay_external: false,
+            ext_relay: String::new(),
+            ext_pin_path: String::new(),
+            ext_info: None,
             out_path,
             password: String::new(),
             confirm: String::new(),
@@ -212,7 +221,15 @@ impl InstallerApp {
 
     fn install_host(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let layout = self.layout.clone()?;
-        let public_relay = plan::public_relay_addr(&self.relay_host)?;
+        let (public_relay, external_relay_pin) = if self.relay_external {
+            let info = self
+                .ext_info
+                .clone()
+                .ok_or("primero cargue y valide el pin del relay publico")?;
+            (info.relay_addr, Some(info.relay_pin))
+        } else {
+            (plan::public_relay_addr(&self.relay_host)?, None)
+        };
         let mut connection_file = PathBuf::from(self.out_path.trim());
         if connection_file.is_dir() {
             connection_file.push(connection::DEFAULT_FILE_NAME);
@@ -229,6 +246,7 @@ impl InstallerApp {
             unattended: self.unattended,
             autostart: self.autostart,
             public_relay,
+            external_relay_pin,
             connection_file,
         };
         let plan = plan::host_plan(&layout, &opts)?;
@@ -256,6 +274,14 @@ impl InstallerApp {
             )?
         };
         self.imported = Some(info);
+        Ok(())
+    }
+
+    /// Lee y valida la direccion y el `relay-cert.der` del relay publico (para mostrar su huella).
+    fn load_external_relay(&mut self) -> Result<(), String> {
+        let addr = plan::public_relay_addr(&self.ext_relay)?;
+        let pin = PathBuf::from(self.ext_pin_path.trim());
+        self.ext_info = Some(connection::from_files(&addr, &pin, None)?);
         Ok(())
     }
 
@@ -297,12 +323,12 @@ impl InstallerApp {
         ui.add_space(8.0);
         if ui
             .button("Equipo que recibe soporte (Host)")
-            .on_hover_text("awawa-host + relay local; acceso desatendido opcional")
+            .on_hover_text("awawa-host + relay local o publico; acceso desatendido opcional")
             .clicked()
         {
             self.screen = Screen::Host;
         }
-        ui.label("Recibe conexiones remotas. Incluye el relay en este mismo equipo.");
+        ui.label("Recibe conexiones remotas. El relay puede estar en este equipo o en un servidor publico.");
         ui.add_space(8.0);
         if ui.button("Agente de soporte (operador)").clicked() {
             self.screen = Screen::Operator;
@@ -319,7 +345,7 @@ impl InstallerApp {
 
     fn host_screen(&mut self, ui: &mut egui::Ui) {
         ui.heading("Equipo que recibe soporte (Host)");
-        ui.label("Instala awawa-host y el relay (UDP 4433, tarea al iniciar el sistema como LOCAL SERVICE).");
+        ui.label("Instala awawa-host y, con relay en este equipo, el relay (UDP 4433, tarea al iniciar el sistema como LOCAL SERVICE).");
         ui.add_space(6.0);
         ui.checkbox(&mut self.autostart, "Abrir awawa-host al iniciar sesion");
         ui.checkbox(
@@ -349,18 +375,56 @@ impl InstallerApp {
             clear_password_undo(ui.ctx());
         }
         ui.add_space(6.0);
-        ui.label("Direccion de este equipo para el otro equipo (IPv4 o nombre):");
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("ips")
-                .selected_text("IPv4 detectadas")
-                .show_ui(ui, |ui| {
-                    for ip in &self.ips {
-                        ui.selectable_value(&mut self.relay_host, ip.clone(), ip);
-                    }
-                });
-            ui.add(egui::TextEdit::singleline(&mut self.relay_host).desired_width(200.0));
-            ui.label(":4433");
-        });
+        ui.radio_value(
+            &mut self.relay_external,
+            false,
+            "Relay en este equipo (red local)",
+        );
+        ui.radio_value(
+            &mut self.relay_external,
+            true,
+            "Relay publico (servidor externo, para redes externas)",
+        );
+        if self.relay_external {
+            ui.label("Direccion del relay (IP o nombre[:puerto]):");
+            let addr_changed = ui
+                .add(egui::TextEdit::singleline(&mut self.ext_relay).desired_width(f32::INFINITY))
+                .changed();
+            ui.label("Pin (ruta de relay-cert.der):");
+            let pin_changed = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.ext_pin_path).desired_width(f32::INFINITY),
+                )
+                .changed();
+            if addr_changed || pin_changed {
+                self.ext_info = None;
+            }
+            if ui.button("Cargar y validar").clicked() {
+                self.ext_info = None;
+                self.error = self.load_external_relay().err();
+            }
+            if let Some(info) = &self.ext_info {
+                ui.label(format!("Relay: {}", info.relay_addr));
+                ui.label(format!(
+                    "Huella del pin: {}",
+                    connection::pin_fingerprint(&info.relay_pin)
+                ));
+                ui.label("Compare la huella con la del servidor del relay.");
+            }
+        } else {
+            ui.label("Direccion de este equipo para el otro equipo (IPv4 o nombre):");
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("ips")
+                    .selected_text("IPv4 detectadas")
+                    .show_ui(ui, |ui| {
+                        for ip in &self.ips {
+                            ui.selectable_value(&mut self.relay_host, ip.clone(), ip);
+                        }
+                    });
+                ui.add(egui::TextEdit::singleline(&mut self.relay_host).desired_width(200.0));
+                ui.label(":4433");
+            });
+        }
         ui.label("Archivo de conexion a generar:");
         ui.add(egui::TextEdit::singleline(&mut self.out_path).desired_width(f32::INFINITY));
         ui.add_space(8.0);
@@ -370,8 +434,9 @@ impl InstallerApp {
                 self.error = None;
                 self.screen = Screen::Role;
             }
+            let ready = self.can_install() && (!self.relay_external || self.ext_info.is_some());
             if ui
-                .add_enabled(self.can_install(), egui::Button::new("Instalar"))
+                .add_enabled(ready, egui::Button::new("Instalar"))
                 .clicked()
             {
                 let ctx = ui.ctx().clone();

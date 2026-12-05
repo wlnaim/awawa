@@ -1,5 +1,5 @@
 //! Persistencia de la identidad del relay en disco: escritura atomica y, para la clave privada, DACL
-//! restringida (Windows).
+//! restringida (Windows) o modo 0600 (unix).
 //!
 //! Escritura: los bytes se escriben en un temporal `<archivo>.<pid>.tmp` de la misma carpeta, se
 //! sincronizan y se renombran sobre el destino (`std::fs::rename`, que en Windows usa `MoveFileExW` con
@@ -12,8 +12,12 @@
 //! Se aplica al crear el temporal (`CreateFileW` con `SECURITY_ATTRIBUTES`), antes de escribir un solo
 //! byte, y se conserva al renombrar. Como el descriptor no fija dueno, no requiere elevacion.
 //!
+//! Unix: el temporal se crea con `create_new` y modo 0600 (`OpenOptionsExt::mode`), antes de escribir un
+//! solo byte, y el renombrado conserva el modo. El modo efectivo es `0600 & !umask`: nunca mas amplio.
+//!
 //! Lectura: `check_key_acl` falla cerrado si la DACL de una clave existente no es exactamente de ese
-//! tipo (protegida y solo `OW`/`SY`/`BA`). Fuera de Windows no hay DACL y la comprobacion no aplica.
+//! tipo (protegida y solo `OW`/`SY`/`BA`). En unix falla cerrado si la ruta no es un archivo regular
+//! (un symlink se rechaza, no se sigue) o si tiene cualquier bit de grupo/otros (`modo & 0o077`).
 
 use std::fs::File;
 use std::io::Write;
@@ -38,19 +42,25 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Escribe `bytes` de forma atomica en `path`; en Windows el archivo nace con `KEY_DACL_SDDL`.
+/// Escribe `bytes` de forma atomica en `path`; en Windows el archivo nace con `KEY_DACL_SDDL` y en unix
+/// con modo 0600.
 pub fn write_key_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(windows)]
     {
         write_via_temp(path, bytes, win::create_protected)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        write_via_temp(path, bytes, unix::create_private)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         write_atomic(path, bytes)
     }
 }
 
-/// Falla si la clave existente tiene una DACL distinta de `KEY_DACL_SDDL` (solo Windows).
+/// Falla si la clave existente tiene una DACL distinta de `KEY_DACL_SDDL` (Windows) o no es un archivo
+/// regular con modo sin bits de grupo/otros (unix).
 pub fn check_key_acl(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -66,10 +76,52 @@ pub fn check_key_acl(path: &Path) -> Result<(), String> {
             path.display()
         ))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "{} no es un archivo regular (enlace simbolico u otro tipo): el relay no usa una \
+                 clave asi. Reemplacelo por un archivo regular o borre relay-cert.der y \
+                 relay-key.der para generar una identidad nueva (habra que redistribuir el pin)",
+                path.display()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            return Ok(());
+        }
+        Err(format!(
+            "{} tiene permisos inseguros (modo {mode:03o}). Restrinjalos con el comando \
+             `chmod 600 '{}'` o borre relay-cert.der y relay-key.der para generar una identidad \
+             nueva (habra que redistribuir el pin)",
+            path.display(),
+            path.display()
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = path;
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::fs::File;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+
+    /// Crea el archivo nuevo (exclusivo) con modo 0600 aplicado en la propia creacion.
+    pub fn create_private(path: &Path) -> std::io::Result<File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
     }
 }
 
@@ -290,8 +342,9 @@ mod win {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::win::{dacl_is_restricted, dacl_sddl};
     use super::*;
 
@@ -310,6 +363,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(windows)]
     #[test]
     fn la_clave_nace_con_la_dacl_esperada_y_sin_temporal() {
         let dir = scratch("dacl");
@@ -361,6 +415,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn una_clave_con_permisos_heredados_falla_cerrado() {
         let dir = scratch("insegura");
@@ -371,6 +426,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn el_comando_icacls_del_mensaje_deja_una_clave_aceptada() {
         let dir = scratch("remedio");
@@ -392,6 +448,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
     fn clasifica_dacl_de_ejemplo() {
         assert!(dacl_is_restricted(KEY_DACL_SDDL));
@@ -409,5 +466,103 @@ mod tests {
         assert!(!dacl_is_restricted("D:P(A;;FA;;;SY)(A;;FA;;;WD)"));
         assert!(!dacl_is_restricted("D:P(D;;FA;;;SY)"));
         assert!(!dacl_is_restricted("D:NO_ACCESS_CONTROL"));
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn la_clave_nace_0600_antes_de_escribir_y_sin_temporal() {
+        let dir = scratch("modo");
+        // El archivo recien creado (vacio) ya tiene 0600: nace asi, no se restringe despues.
+        let probe = dir.join("probe.tmp");
+        let file = unix::create_private(&probe).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 0);
+        assert_eq!(mode_of(&probe), 0o600);
+        assert!(
+            unix::create_private(&probe).is_err(),
+            "create_new exclusivo"
+        );
+        drop(file);
+        std::fs::remove_file(&probe).unwrap();
+
+        let key = dir.join("relay-key.der");
+        write_key_atomic(&key, b"secreto").unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), b"secreto");
+        assert_eq!(mode_of(&key), 0o600);
+        assert!(leftovers(&dir).is_empty(), "no debe quedar temporal");
+        assert!(check_key_acl(&key).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn el_reemplazo_atomico_conserva_0600() {
+        let dir = scratch("reemplazo-modo");
+        let key = dir.join("relay-key.der");
+        write_key_atomic(&key, b"uno").unwrap();
+        write_key_atomic(&key, b"dos").unwrap();
+        assert_eq!(mode_of(&key), 0o600);
+        assert!(leftovers(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn una_clave_con_bits_de_grupo_u_otros_falla_cerrado() {
+        let dir = scratch("insegura-modo");
+        let key = dir.join("relay-key.der");
+        std::fs::write(&key, b"secreto").unwrap();
+        for mode in [0o644, 0o640, 0o604, 0o660, 0o666, 0o777] {
+            set_mode(&key, mode); // no depende del umask
+            let err = check_key_acl(&key).unwrap_err();
+            assert!(err.contains("permisos inseguros"), "{mode:o}: {err}");
+            assert!(
+                err.contains(&format!("`chmod 600 '{}'`", key.display())),
+                "{mode:o}: {err}"
+            );
+        }
+        for mode in [0o600, 0o400, 0o700] {
+            set_mode(&key, mode);
+            assert!(check_key_acl(&key).is_ok(), "{mode:o}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rechaza_lo_que_no_es_un_archivo_regular() {
+        let dir = scratch("no-regular");
+        let real = dir.join("real.der");
+        std::fs::write(&real, b"secreto").unwrap();
+        set_mode(&real, 0o600);
+
+        // Un symlink a un archivo 0600 valido tambien se rechaza: no se sigue.
+        let link = dir.join("relay-key.der");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = check_key_acl(&link).unwrap_err();
+        assert!(err.contains("no es un archivo regular"), "{err}");
+
+        let sub = dir.join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        let err = check_key_acl(&sub).unwrap_err();
+        assert!(err.contains("no es un archivo regular"), "{err}");
+
+        assert!(check_key_acl(&dir.join("no-existe")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

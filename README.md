@@ -118,6 +118,8 @@ Para firmar con Authenticode se agrega `-CertThumbprint <huella>`.
 3. En el equipo asistido, abre **Awawa - Este equipo** y comparte el ID y la contraseña con el agente.
 4. El agente se conecta desde **Awawa - Agente de Soporte** y el usuario aprueba la solicitud.
 
+Para conectar equipos en redes distintas con un relay público en un VPS Linux, consulta [docs/relay-publico.md](docs/relay-publico.md).
+
 ## Licencia
 
 Consulta el archivo [LICENSE](LICENSE).

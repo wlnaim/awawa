@@ -3,8 +3,10 @@
 //! Roles:
 //! - **Equipo que recibe soporte (Host)**: `awawa-host` + `awawa-relay` local (tarea al iniciar el
 //!   sistema como LOCAL SERVICE, UDP 4433 abierto solo para el relay), accesos directos y, con la
-//!   casilla "Acceso desatendido", el servicio con su contrasena. Genera el archivo de conexion
-//!   `.rrs` para el otro equipo.
+//!   casilla "Acceso desatendido", el servicio con su contrasena. Con "Relay publico" no instala
+//!   relay local: host y servicio salen hacia un relay en un servidor externo (`--relay` y
+//!   `--relay-pin` en `--dry-run`), para conexiones desde redes externas. Genera el archivo de
+//!   conexion `.rrs` para el otro equipo.
 //! - **Agente de soporte (operador)**: `awawa-operator` + el pin del relay y la clave del host
 //!   importados del `.rrs` (o a mano).
 //! - **Mantenimiento**: reconfigurar (volver a elegir rol) o desinstalar.
@@ -12,7 +14,7 @@
 //! Sin argumentos abre la interfaz. `--dry-run` imprime el plan de acciones sin ejecutar nada:
 //!
 //! ```text
-//! awawa-installer --dry-run --host [--unattended] [--autostart] [--ip <IPv4|nombre>] [--out <archivo.rrs>]
+//! awawa-installer --dry-run --host [--unattended] [--autostart] (--ip <IPv4|nombre> | --relay <host:puerto> --relay-pin <relay-cert.der>) [--out <archivo.rrs>]
 //! awawa-installer --dry-run --operator --connection <archivo.rrs>
 //! awawa-installer --dry-run --operator --relay <ip:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]
 //! awawa-installer --dry-run --uninstall [--remove-data]
@@ -41,7 +43,7 @@ use connection::ConnectionInfo;
 use paths::Layout;
 use plan::{HostOptions, OperatorOptions, UninstallOptions};
 
-const USAGE: &str = "uso: awawa-installer [--dry-run (--host [--unattended] [--autostart] [--ip <IPv4|nombre>] [--out <archivo.rrs>] | --operator (--connection <archivo.rrs> | --relay <ip:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]) | --uninstall [--remove-data])]";
+const USAGE: &str = "uso: awawa-installer [--dry-run (--host [--unattended] [--autostart] [--ip <IPv4|nombre> | --relay <host:puerto> --relay-pin <relay-cert.der>] [--out <archivo.rrs>] | --operator (--connection <archivo.rrs> | --relay <ip:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]) | --uninstall [--remove-data])]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RoleArgs {
@@ -49,6 +51,8 @@ enum RoleArgs {
         unattended: bool,
         autostart: bool,
         ip: Option<String>,
+        relay: Option<String>,
+        relay_pin: Option<PathBuf>,
         out: Option<PathBuf>,
     },
     Operator {
@@ -81,6 +85,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             unattended: false,
             autostart: false,
             ip: None,
+            relay: None,
+            relay_pin: None,
             out: None,
         },
         Some("--operator") => RoleArgs::Operator {
@@ -102,6 +108,8 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
             (RoleArgs::Host { unattended, .. }, "--unattended") => *unattended = true,
             (RoleArgs::Host { autostart, .. }, "--autostart") => *autostart = true,
             (RoleArgs::Host { ip, .. }, "--ip") => *ip = Some(value()?),
+            (RoleArgs::Host { relay, .. }, "--relay") => *relay = Some(value()?),
+            (RoleArgs::Host { relay_pin, .. }, "--relay-pin") => *relay_pin = Some(value()?.into()),
             (RoleArgs::Host { out, .. }, "--out") => *out = Some(value()?.into()),
             (RoleArgs::Operator { connection, .. }, "--connection") => {
                 *connection = Some(value()?.into());
@@ -121,6 +129,20 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         && connection.is_some() == relay.is_some()
     {
         return Err("--operator necesita --connection o bien --relay y --relay-pin".into());
+    }
+    if let RoleArgs::Host {
+        ip,
+        relay,
+        relay_pin,
+        ..
+    } = &role
+    {
+        if relay.is_some() != relay_pin.is_some() {
+            return Err("--host con relay publico necesita --relay y --relay-pin".into());
+        }
+        if relay.is_some() && ip.is_some() {
+            return Err("--relay no se combina con --ip".into());
+        }
     }
     Ok(Cli::DryRun(role))
 }
@@ -162,8 +184,18 @@ fn dry_run_text(role: &RoleArgs, layout: &Layout) -> Result<String, String> {
             unattended,
             autostart,
             ip,
+            relay,
+            relay_pin,
             out: file,
         } => {
+            let external = match (relay, relay_pin) {
+                (Some(relay), Some(pin)) => Some(connection::from_files(
+                    &plan::public_relay_addr(relay)?,
+                    pin,
+                    None,
+                )?),
+                _ => None,
+            };
             let host = match ip {
                 Some(ip) => ip.clone(),
                 None => ipv4::local_ipv4()
@@ -174,21 +206,35 @@ fn dry_run_text(role: &RoleArgs, layout: &Layout) -> Result<String, String> {
             let opts = HostOptions {
                 unattended: *unattended,
                 autostart: *autostart,
-                public_relay: plan::public_relay_addr(&host)?,
+                public_relay: match &external {
+                    Some(info) => info.relay_addr.clone(),
+                    None => plan::public_relay_addr(&host)?,
+                },
+                external_relay_pin: external.as_ref().map(|info| info.relay_pin.clone()),
                 connection_file: file
                     .clone()
                     .unwrap_or_else(|| layout.default_connection_file()),
             };
             out.push_str(&format!(
-                "Rol: Equipo que recibe soporte (Host). Desatendido: {}. Al iniciar sesion: {}.\nIPv4 detectadas: {}\n",
+                "Rol: Equipo que recibe soporte (Host). Desatendido: {}. Al iniciar sesion: {}.\n",
                 si_no(opts.unattended),
                 si_no(opts.autostart),
-                ipv4::local_ipv4()
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
             ));
+            match &external {
+                Some(info) => out.push_str(&format!(
+                    "Relay publico {} | huella del pin {}\n",
+                    info.relay_addr,
+                    connection::pin_fingerprint(&info.relay_pin)
+                )),
+                None => out.push_str(&format!(
+                    "IPv4 detectadas: {}\n",
+                    ipv4::local_ipv4()
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+            }
             if opts.unattended {
                 out.push_str("La contrasena desatendida se pide en la interfaz (12-128 caracteres, con confirmacion); no aparece en el plan.\n");
             }
@@ -315,6 +361,27 @@ mod tests {
                 unattended: true,
                 autostart: false,
                 ip: Some("10.0.0.2".into()),
+                relay: None,
+                relay_pin: None,
+                out: None
+            }))
+        );
+        assert_eq!(
+            parse_cli(&args(&[
+                "--dry-run",
+                "--host",
+                "--unattended",
+                "--relay",
+                "203.0.113.10:4433",
+                "--relay-pin",
+                "relay-cert.der"
+            ])),
+            Ok(Cli::DryRun(RoleArgs::Host {
+                unattended: true,
+                autostart: false,
+                ip: None,
+                relay: Some("203.0.113.10:4433".into()),
+                relay_pin: Some("relay-cert.der".into()),
                 out: None
             }))
         );
@@ -339,6 +406,23 @@ mod tests {
         assert!(parse_cli(&args(&["--host"])).is_err());
         assert!(parse_cli(&args(&["--dry-run", "--host", "--remove-data"])).is_err());
         assert!(parse_cli(&args(&["--dry-run", "--host", "--ip"])).is_err());
+        // El relay publico exige direccion y pin juntos y no se combina con --ip.
+        assert!(parse_cli(&args(&["--dry-run", "--host", "--relay", "1.2.3.4:4433"])).is_err());
+        assert!(parse_cli(&args(&["--dry-run", "--host", "--relay-pin", "r.der"])).is_err());
+        assert!(
+            parse_cli(&args(&[
+                "--dry-run",
+                "--host",
+                "--ip",
+                "10.0.0.2",
+                "--relay",
+                "1.2.3.4:4433",
+                "--relay-pin",
+                "r.der"
+            ]))
+            .is_err()
+        );
+        assert!(parse_cli(&args(&["--dry-run", "--host", "--relay"])).is_err());
         // La contrasena nunca se acepta por argumentos.
         assert!(parse_cli(&args(&["--dry-run", "--host", "--password", "x"])).is_err());
     }
@@ -351,6 +435,8 @@ mod tests {
                 unattended: true,
                 autostart: true,
                 ip: Some("192.168.1.20".into()),
+                relay: None,
+                relay_pin: None,
                 out: None,
             },
             &layout,
@@ -361,5 +447,35 @@ mod tests {
         assert!(text.contains(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs"));
         let text = dry_run_text(&RoleArgs::Uninstall { remove_data: false }, &layout).unwrap();
         assert!(text.contains("Conservar datos de ProgramData: si"));
+    }
+
+    #[test]
+    fn dry_run_del_host_con_relay_publico() {
+        let layout = Layout::for_tests();
+        let pin = std::env::temp_dir().join(format!("awawa-prueba-pin-{}.der", std::process::id()));
+        std::fs::write(&pin, connection::tests::sample_pin()).unwrap();
+        let role = |relay: &str, pin: &std::path::Path| RoleArgs::Host {
+            unattended: true,
+            autostart: false,
+            ip: None,
+            relay: Some(relay.into()),
+            relay_pin: Some(pin.to_path_buf()),
+            out: None,
+        };
+        let text = dry_run_text(&role("203.0.113.10", &pin), &layout);
+        let bad_addr = dry_run_text(&role("203.0.113.10 & calc", &pin), &layout);
+        let missing = dry_run_text(
+            &role("203.0.113.10:4433", &pin.with_extension("no")),
+            &layout,
+        );
+        std::fs::remove_file(&pin).unwrap();
+        let text = text.unwrap();
+        assert!(text.contains("Relay publico 203.0.113.10:4433 | huella del pin"));
+        assert!(text.contains("relay=203.0.113.10:4433"));
+        assert!(text.contains(r"conexion\host-relay-cert.der"));
+        assert!(!text.contains("Extraer awawa-relay.exe"));
+        assert!(!text.contains("IPv4 detectadas"));
+        assert!(bad_addr.is_err());
+        assert!(missing.is_err());
     }
 }

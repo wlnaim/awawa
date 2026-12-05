@@ -35,6 +35,9 @@ use crate::system::{ServiceState, System};
 use crate::win32::set_owner_and_dacl;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Intentos totales y espera entre ellos al borrar un archivo que aun puede estar en uso (~5 s).
+const REMOVE_FILE_INTENTOS: u32 = 10;
+const REMOVE_FILE_ESPERA: Duration = Duration::from_millis(500);
 
 pub struct RealSystem {
     service_data_dir: PathBuf,
@@ -121,9 +124,22 @@ impl System for RealSystem {
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), String> {
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io(path, e)),
-            _ => Ok(()),
+        // Tras detener un proceso (p. ej. `schtasks /End`) Windows puede tardar en soltar la imagen del
+        // ejecutable: ante un error distinto de NotFound se reintenta unos segundos y, si persiste,
+        // se devuelve el mismo error de siempre. Exito y NotFound no esperan.
+        let mut intento = 1;
+        loop {
+            match std::fs::remove_file(path) {
+                Err(e)
+                    if e.kind() != std::io::ErrorKind::NotFound
+                        && intento < REMOVE_FILE_INTENTOS =>
+                {
+                    intento += 1;
+                    std::thread::sleep(REMOVE_FILE_ESPERA);
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(path, e)),
+                _ => return Ok(()),
+            }
         }
     }
 
