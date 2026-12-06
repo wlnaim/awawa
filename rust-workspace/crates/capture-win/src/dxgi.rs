@@ -44,6 +44,9 @@ const FIRST_ACQUIRE_TIMEOUT_MS: u32 = 1000;
 pub(crate) enum DxgiFailure {
     /// DXGI Desktop Duplication no está soportado en esta sesión: procede el respaldo GDI.
     Unsupported,
+    /// Fallo de capacidad (factory, enumeración, dispositivo o `DuplicateOutput`): conserva el
+    /// error original. Solo cambia a GDI mientras DXGI no haya entregado ningún fotograma.
+    Capability(CaptureError),
     Capture(CaptureError),
 }
 
@@ -53,13 +56,21 @@ impl From<DxgiFailure> for CaptureError {
             DxgiFailure::Unsupported => {
                 CaptureError::BackendFailure("DXGI Desktop Duplication no soportado".to_string())
             }
-            DxgiFailure::Capture(error) => error,
+            DxgiFailure::Capability(error) | DxgiFailure::Capture(error) => error,
         }
     }
 }
 
 fn failure(call: &str, error: &windows::core::Error) -> DxgiFailure {
     DxgiFailure::Capture(CaptureError::BackendFailure(format!(
+        "{call}: {:#010x}",
+        error.code().0
+    )))
+}
+
+/// Igual que `failure`, pero marca el fallo como de capacidad.
+fn capability_failure(call: &str, error: &windows::core::Error) -> DxgiFailure {
+    DxgiFailure::Capability(CaptureError::BackendFailure(format!(
         "{call}: {:#010x}",
         error.code().0
     )))
@@ -244,14 +255,14 @@ fn enumerate_outputs() -> Result<Vec<OutputSlot>, DxgiFailure> {
     // SAFETY: llamadas COM sin punteros crudos; los errores se propagan.
     unsafe {
         let factory: IDXGIFactory1 =
-            CreateDXGIFactory1().map_err(|e| failure("CreateDXGIFactory1", &e))?;
+            CreateDXGIFactory1().map_err(|e| capability_failure("CreateDXGIFactory1", &e))?;
         let mut slots = Vec::new();
         let mut adapter_index = 0;
         loop {
             let adapter = match factory.EnumAdapters1(adapter_index) {
                 Ok(adapter) => adapter,
                 Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(e) => return Err(failure("EnumAdapters1", &e)),
+                Err(e) => return Err(capability_failure("EnumAdapters1", &e)),
             };
             adapter_index += 1;
             let mut output_index = 0;
@@ -259,10 +270,12 @@ fn enumerate_outputs() -> Result<Vec<OutputSlot>, DxgiFailure> {
                 let output = match adapter.EnumOutputs(output_index) {
                     Ok(output) => output,
                     Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                    Err(e) => return Err(failure("EnumOutputs", &e)),
+                    Err(e) => return Err(capability_failure("EnumOutputs", &e)),
                 };
                 output_index += 1;
-                let desc = output.GetDesc().map_err(|e| failure("GetDesc", &e))?;
+                let desc = output
+                    .GetDesc()
+                    .map_err(|e| capability_failure("GetDesc", &e))?;
                 if !desc.AttachedToDesktop.as_bool() {
                     continue;
                 }
@@ -301,9 +314,11 @@ fn start_duplication(slot: &OutputSlot) -> Result<ActiveDuplication, DxgiFailure
             Some(&mut context),
         )
     }
-    .map_err(|e| failure("D3D11CreateDevice", &e))?;
+    .map_err(|e| capability_failure("D3D11CreateDevice", &e))?;
     let (Some(device), Some(context)) = (device, context) else {
-        return Err(failure_msg("D3D11CreateDevice sin dispositivo"));
+        return Err(DxgiFailure::Capability(CaptureError::BackendFailure(
+            "D3D11CreateDevice sin dispositivo".to_string(),
+        )));
     };
     // SAFETY: `device` es un dispositivo D3D11 válido creado sobre el adaptador de la salida.
     let duplication = match unsafe { slot.output.DuplicateOutput(&device) } {
@@ -312,7 +327,7 @@ fn start_duplication(slot: &OutputSlot) -> Result<ActiveDuplication, DxgiFailure
             return Err(DxgiFailure::Capture(CaptureError::SecureDesktopOrUacActive));
         }
         Err(e) if e.code() == DXGI_ERROR_UNSUPPORTED => return Err(DxgiFailure::Unsupported),
-        Err(e) => return Err(failure("DuplicateOutput", &e)),
+        Err(e) => return Err(capability_failure("DuplicateOutput", &e)),
     };
     Ok(ActiveDuplication {
         device,

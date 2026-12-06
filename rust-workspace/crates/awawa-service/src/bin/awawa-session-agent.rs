@@ -114,7 +114,13 @@ fn main() {
     let (ui_ready_tx, ui_ready) = tokio::sync::watch::channel(false);
     let info = Arc::new(Mutex::new(BannerInfo::default()));
     let video: VideoSourceFactory = Arc::new(|| {
-        let capturer = ConsentGatedCapturer::open_windows().map_err(|e| format!("{e:?}"))?;
+        let capturer = ConsentGatedCapturer::open_windows().map_err(|e| {
+            if e == capture_win::CaptureError::NoDisplayAttached {
+                capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string()
+            } else {
+                format!("{e:?}")
+            }
+        })?;
         let source = CaptureSource::new(capturer, crate::backends::probe_input_desktop)?;
         Ok(Box::new(source) as Box<dyn VideoSource>)
     });
@@ -127,6 +133,7 @@ fn main() {
         local_stop,
         ui_ready,
         ui_ready_timeout: agent::UI_READY_TIMEOUT,
+        display_available: capture_win::display_available,
     };
 
     // La pipe y la sesion viven en su propio hilo: al terminar, el proceso sale sin esperar a la UI.

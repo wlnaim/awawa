@@ -10,6 +10,7 @@
 //! - [`agent_launcher`]: lanzamiento del agente en la sesion del usuario con su token.
 //! - [`trust`]: validacion fail-closed de directorios y archivos (dueno, DACL, reparse points).
 //! - [`session_tracker`]: sesion remota activa y su monitor; revalidacion ante cambio/revocacion.
+//! - [`target_session`]: decision pura de la sesion atendida (consola con usuario o la unica sesion RDP activa).
 //! - [`unattended_auth`]: autenticacion que recarga el verificador del disco en cada intento.
 //! - [`identity`]: SID y nombre de cuenta desde el token.
 //! - [`admin_ops`]: configurar/cambiar/revocar la contrasena persistente sobre el almacen.
@@ -36,6 +37,7 @@ pub mod relay_config;
 pub mod service_identity;
 pub mod session_events;
 pub mod session_tracker;
+pub mod target_session;
 pub mod trust;
 pub mod unattended_auth;
 pub mod unattended_net;

@@ -146,6 +146,9 @@ pub struct AgentConfig {
     pub ui_ready: watch::Receiver<bool>,
     /// Plazo para esa senal tras recibir `Start` ([`UI_READY_TIMEOUT`] en produccion).
     pub ui_ready_timeout: Duration,
+    /// Sonda de pantallas activas (`capture_win::display_available` en produccion): si la UI no
+    /// llega a estar lista y no hay ninguna pantalla, el motivo del fallo es el aviso del operador.
+    pub display_available: fn() -> bool,
 }
 
 /// Motivo de salida del agente.
@@ -332,7 +335,7 @@ async fn session(
 ) -> AgentExit {
     let first = tokio::select! {
         order = timeout(START_TIMEOUT, orders.recv()) => order.ok().flatten(),
-        stop = cfg.local_stop.recv() => return local_exit(out, stop),
+        stop = cfg.local_stop.recv() => return local_exit(out, stop, cfg.display_available),
     };
     let Some(ServiceToAgent::Start {
         service_id,
@@ -368,11 +371,14 @@ async fn session(
                 }
                 Some(_) => {}
             },
-            stop = cfg.local_stop.recv() => return local_exit(out, stop),
+            stop = cfg.local_stop.recv() => return local_exit(out, stop, cfg.display_available),
         }
     }
     if !*cfg.ui_ready.borrow() {
-        let reason = "banner o atajo global no disponibles".to_string();
+        let reason = ui_failure_reason(
+            cfg.display_available,
+            "banner o atajo global no disponibles",
+        );
         out.send(AgentToService::Failed {
             reason: reason.clone(),
         });
@@ -385,7 +391,7 @@ async fn session(
         session_fingerprint,
     );
     if cfg.local_stop.fired() {
-        return local_exit(out, cfg.local_stop.try_recv().ok());
+        return local_exit(out, cfg.local_stop.try_recv().ok(), cfg.display_available);
     }
     cfg.gate.activate(
         ApprovedActiveSession::for_session_agent(grant, session_id, now, None),
@@ -396,7 +402,7 @@ async fn session(
     if cfg.local_stop.fired() {
         cfg.gate
             .revoke("El usuario local revoco el control", Instant::now());
-        return local_exit(out, cfg.local_stop.try_recv().ok());
+        return local_exit(out, cfg.local_stop.try_recv().ok(), cfg.display_available);
     }
     {
         let mut banner = cfg.banner.lock().unwrap_or_else(|p| p.into_inner());
@@ -508,16 +514,33 @@ async fn session(
             _ = heartbeat.tick() => {
                 cfg.gate.tick_heartbeat(Instant::now());
             }
-            stop = cfg.local_stop.recv() => return local_exit(out, stop),
+            stop = cfg.local_stop.recv() => return local_exit(out, stop, cfg.display_available),
         }
     }
 }
 
+/// Motivo de `Failed` cuando la UI del banner no queda lista: sin ninguna pantalla activa es el
+/// aviso para el operador; en otro caso, `generic`.
+fn ui_failure_reason(display_available: fn() -> bool, generic: &str) -> String {
+    if display_available() {
+        generic.to_string()
+    } else {
+        capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string()
+    }
+}
+
 /// Salida por kill-switch o por falta de atajo global (la compuerta ya esta revocada).
-fn local_exit(out: &AgentOut, stop: Option<LocalStop>) -> AgentExit {
+fn local_exit(
+    out: &AgentOut,
+    stop: Option<LocalStop>,
+    display_available: fn() -> bool,
+) -> AgentExit {
     match stop {
         Some(LocalStop::HotkeyUnavailable) => {
-            let reason = "atajo global de revocacion no disponible".to_string();
+            let reason = ui_failure_reason(
+                display_available,
+                "atajo global de revocacion no disponible",
+            );
             out.send(AgentToService::Failed {
                 reason: reason.clone(),
             });
@@ -870,6 +893,10 @@ mod tests {
     }
 
     fn rig_with_ui(ready: bool) -> Rig {
+        rig_with_probe(ready, || true)
+    }
+
+    fn rig_with_probe(ready: bool, display_available: fn() -> bool) -> Rig {
         let (agent_end, service_end) = tokio::io::duplex(1 << 20);
         let input = Arc::new(Mutex::new(InputLog::default()));
         let gate = SessionGate::new(Box::new(SimInput(input.clone())));
@@ -893,6 +920,7 @@ mod tests {
                 local_stop,
                 ui_ready,
                 ui_ready_timeout: Duration::from_millis(400),
+                display_available,
             },
         ));
         let (service_r, service_w) = tokio::io::split(service_end);
@@ -1155,6 +1183,72 @@ mod tests {
         assert_eq!(*r.captures.lock().unwrap(), 0);
     }
 
+    /// Con la espera del banner vencida y la sonda sin ninguna pantalla, el motivo de `Failed` es el
+    /// aviso del operador (y no se activa la sesion).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn banner_vencido_sin_pantalla_avisa_al_operador() {
+        let mut r = rig_with_probe(false, || false);
+        r.send(start_order()).await;
+        let notice = capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string();
+        assert_eq!(
+            r.next_message().await,
+            AgentToService::Failed {
+                reason: notice.clone()
+            }
+        );
+        assert_eq!(r.exit().await, AgentExit::Failed(notice));
+        assert!(!r.gate.is_active());
+        assert_eq!(*r.captures.lock().unwrap(), 0);
+    }
+
+    /// Con pantalla (real o simulada) el vencimiento del banner conserva el texto de siempre.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn banner_vencido_con_pantalla_conserva_el_texto() {
+        let mut r = rig_with_probe(false, || true);
+        r.send(start_order()).await;
+        let reason = "banner o atajo global no disponibles".to_string();
+        assert_eq!(
+            r.next_message().await,
+            AgentToService::Failed {
+                reason: reason.clone()
+            }
+        );
+        assert_eq!(r.exit().await, AgentExit::Failed(reason));
+    }
+
+    /// Canal de la UI cerrado sin senal y sin pantalla: mismo aviso que al vencer la espera.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn canal_de_ui_cerrado_sin_pantalla_avisa_al_operador() {
+        let mut r = rig_with_probe(false, || false);
+        // Soltar el emisor original cierra el canal; el nuevo solo conserva el campo.
+        r.ui_ready_tx = watch::channel(false).0;
+        r.send(start_order()).await;
+        let notice = capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string();
+        assert_eq!(
+            r.next_message().await,
+            AgentToService::Failed {
+                reason: notice.clone()
+            }
+        );
+        assert_eq!(r.exit().await, AgentExit::Failed(notice));
+        assert!(!r.gate.is_active());
+    }
+
+    /// Sin atajo global y sin ninguna pantalla la causa se informa igual que con el banner vencido.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sin_atajo_global_y_sin_pantalla_avisa_al_operador() {
+        let mut r = rig_with_probe(true, || false);
+        r.kill.trigger(LocalStop::HotkeyUnavailable);
+        let notice = capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string();
+        assert_eq!(
+            r.next_message().await,
+            AgentToService::Failed {
+                reason: notice.clone()
+            }
+        );
+        assert_eq!(r.exit().await, AgentExit::Failed(notice));
+    }
+
     /// Un kill-switch pulsado antes de activar deja su marca: la compuerta no queda
     /// activa ni se anuncian monitores.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1218,6 +1312,7 @@ mod tests {
                 local_stop,
                 ui_ready: watch::channel(true).1,
                 ui_ready_timeout: UI_READY_TIMEOUT,
+                display_available: || true,
             },
         ));
         let (mut sr, mut sw) = tokio::io::split(pipe);
@@ -1389,6 +1484,7 @@ mod tests {
                 local_stop,
                 ui_ready: watch::channel(true).1,
                 ui_ready_timeout: STEP,
+                display_available: || true,
             },
         ));
         let (mut sr, mut sw) = tokio::io::split(service_end);
@@ -1452,6 +1548,7 @@ mod tests {
                 local_stop,
                 ui_ready: watch::channel(true).1,
                 ui_ready_timeout: STEP,
+                display_available: || true,
             },
         ));
         let (mut sr, mut sw) = tokio::io::split(service_end);

@@ -15,13 +15,14 @@
 //!    y cierra sin contar intento. ID equivocado o efimero invalido: cierra sin responder.
 //! 3. Registro cifrado n.º 0 con la contrasena -> [`ServiceAuth::authenticate`] (audita cada
 //!    intento) -> registro n.º 0 con `UnattendedAuthReply` generico. `Rejected`: envia y cierra.
-//! 4. `Granted`: fija la sesion de consola y el SID de su usuario, crea la pipe con DACL para ese
+//! 4. `Granted`: fija la sesion objetivo (la consola si tiene usuario; si no, la unica sesion RDP
+//!    activa con usuario) y el SID de su usuario, crea la pipe con DACL para ese
 //!    SID, lanza el agente, comprueba que el cliente de la pipe es exactamente el PID lanzado y
 //!    envia al operador `DisplayTopologyChanged` con los monitores del agente antes de cualquier
 //!    fotograma. No hay `ApprovalResult` ni modal local: la autorizacion es la contrasena.
 //! 5. Sesion: entrada del operador -> agente (solo si el monitor la permite), video del agente ->
 //!    `VideoStreamSealer` en streams unidireccionales, eventos `WTS_*`, sondeos del escritorio y
-//!    revalidacion cada [`Timings::revalidate`] (generacion vigente, sesion de consola y SID).
+//!    revalidacion cada [`Timings::revalidate`] (generacion vigente, sesion objetivo y SID).
 //! 6. Fin: aviso `SessionRevoked` al operador, `Stop` al agente (libera teclas y sale) y
 //!    `TerminateProcess` solo si no salio en [`Timings::agent_exit`].
 //!
@@ -61,7 +62,7 @@ use crate::agent_pipe::{
     send_to_agent,
 };
 use crate::dpapi_store::VerifierFileStore;
-use crate::session_tracker::{SessionTracker, TrackerStep, authorizable_session};
+use crate::session_tracker::{SessionTracker, TrackerStep};
 use crate::unattended_auth::{ServiceAuthError, authenticate_unattended, current_status};
 use crate::winutil::unix_ms_now;
 
@@ -82,7 +83,7 @@ pub struct Timings {
     pub password: Duration,
     /// Plazo para que el agente lanzado se conecte a la pipe y anuncie sus monitores.
     pub agent_connect: Duration,
-    /// Periodo de la revalidacion (generacion, sesion de consola y SID): 2 s.
+    /// Periodo de la revalidacion (generacion, sesion objetivo y SID): 2 s.
     pub revalidate: Duration,
     /// Plazo del cierre ordenado: tras pedir `Stop`, el agente tiene este tiempo para liberar
     /// teclas y salir antes de `TerminateProcess` (5 s).
@@ -181,7 +182,8 @@ pub trait PipeAcceptor: Send + 'static {
 pub trait AgentPlatform: Send + 'static {
     type Acceptor: PipeAcceptor;
     type Process: AgentProcess;
-    /// `WTSGetActiveConsoleSessionId`; `None` sin consola.
+    /// Sesion objetivo: la consola si tiene usuario; si no, la unica sesion RDP activa con usuario.
+    /// `None` si no hay ninguna o hay varias.
     fn active_console_session(&mut self) -> Option<u32>;
     /// SID del usuario de la sesion (desde su token).
     fn session_user_sid(&mut self, session_id: u32) -> Option<String>;
@@ -230,7 +232,7 @@ impl AgentPlatform for WindowsPlatform {
     type Process = WindowsAgent;
 
     fn active_console_session(&mut self) -> Option<u32> {
-        authorizable_session(crate::agent_launcher::active_console_session())
+        crate::agent_launcher::target_session()
     }
 
     fn session_user_sid(&mut self, session_id: u32) -> Option<String> {
@@ -577,14 +579,14 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
         let started = self.start_agent(&pinned, generation).await;
         let (pipe_write, mut process, mut agent_rx, monitors) = match started {
             Ok(parts) => parts,
-            Err((reason, process)) => {
+            Err((reason, process, notice)) => {
                 // Fallo del agente o PID ajeno en la pipe: queda auditado con su motivo.
                 let step = self.tracker.end(reason);
                 if let Some(event) = step.audit {
                     self.audit(event, Some(&pinned));
                 }
                 let msg = HostToClientMessage::SessionRevoked {
-                    reason: end_text(reason).to_string(),
+                    reason: notice.unwrap_or_else(|| end_text(reason)).to_string(),
                 };
                 out.send(&msg);
                 drop(out);
@@ -753,25 +755,27 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
             AgentRx,
             Vec<awawa_protocol::MonitorDescriptor>,
         ),
-        (EndReason, Option<P::Process>),
+        // Motivo, proceso a terminar y, si el agente reporto que no hay ninguna pantalla, el aviso
+        // para el operador.
+        (EndReason, Option<P::Process>, Option<&'static str>),
     > {
         let unavailable = || EndReason::AgentFailed;
         let acceptor = self
             .platform
             .create_pipe(&pinned.user_sid)
-            .map_err(|_| (unavailable(), None))?;
+            .map_err(|_| (unavailable(), None, None))?;
         let process = self
             .platform
             .launch_agent(pinned.windows_session, acceptor.name())
-            .map_err(|_| (unavailable(), None))?;
+            .map_err(|_| (unavailable(), None, None))?;
         let accepted = timeout(self.timings.agent_connect, acceptor.accept()).await;
         let pipe = match accepted {
             Ok(Ok((pipe, client_pid))) if client_pid == process.pid() => pipe,
             // Otro proceso se conecto a la pipe: se cierra (al soltarla) y se termina el agente
             // propio.
-            Ok(Ok(_)) => return Err((EndReason::ForeignPipeClient, Some(process))),
+            Ok(Ok(_)) => return Err((EndReason::ForeignPipeClient, Some(process), None)),
             // Nadie a tiempo o error de la pipe.
-            _ => return Err((unavailable(), Some(process))),
+            _ => return Err((unavailable(), Some(process), None)),
         };
         let (read_half, mut write_half) = tokio::io::split(pipe);
         let mut rx = AgentRx::spawn(read_half);
@@ -782,13 +786,24 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
             generation,
         };
         if !self.to_agent(&mut write_half, &start).await {
-            return Err((unavailable(), Some(process)));
+            return Err((unavailable(), Some(process), None));
         }
         match timeout(self.timings.agent_connect, rx.messages.recv()).await {
             Ok(Some(AgentToService::Started { monitors })) if !monitors.is_empty() => {
                 Ok((write_half, process, rx, monitors))
             }
-            _ => Err((unavailable(), Some(process))),
+            // Solo el aviso exacto de captura sin pantalla llega al operador; otro motivo del
+            // agente no se muestra.
+            Ok(Some(AgentToService::Failed { reason }))
+                if reason == capture_win::NO_DISPLAY_OPERATOR_NOTICE =>
+            {
+                Err((
+                    unavailable(),
+                    Some(process),
+                    Some(capture_win::NO_DISPLAY_OPERATOR_NOTICE),
+                ))
+            }
+            _ => Err((unavailable(), Some(process), None)),
         }
     }
 

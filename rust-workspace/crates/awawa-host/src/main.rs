@@ -108,7 +108,13 @@ fn connect_relay(
 ) -> Result<Box<dyn HostTransport>, String> {
     let (relay_addr, pin) = resolve(&parse_args(args)?)?;
     let video: VideoSourceFactory = Arc::new(|| {
-        let capturer = ConsentGatedCapturer::open_windows().map_err(|e| format!("{e:?}"))?;
+        let capturer = ConsentGatedCapturer::open_windows().map_err(|e| {
+            if e == capture_win::CaptureError::NoDisplayAttached {
+                capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string()
+            } else {
+                format!("{e:?}")
+            }
+        })?;
         let source = CaptureSource::new(capturer, probe_input_desktop)?;
         Ok(Box::new(source) as Box<dyn VideoSource>)
     });

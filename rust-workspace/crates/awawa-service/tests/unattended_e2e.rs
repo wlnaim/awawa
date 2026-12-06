@@ -903,6 +903,19 @@ async fn filas_cambio_de_sesion_y_de_usuario() {
     assert_eq!(count(&h.audit_lines(), "session_switched"), 2);
 }
 
+/// Con la sesion activa, la consola deja de tener sesion objetivo (equipo sin consola con usuario):
+/// la revalidacion termina la sesion como cambio de sesion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sesion_objetivo_que_desaparece_termina_como_cambio_de_sesion() {
+    let mut h = start().await;
+    let (mut op, mut agent) = h.session().await;
+    *h.state.console.lock().unwrap() = None;
+    assert!(revoked(&mut op).await.contains("autenticarse otra vez"));
+    agent.obey_stop().await;
+    h.wait_registered().await;
+    assert_eq!(count(&h.audit_lines(), "session_switched"), 1);
+}
+
 /// Parada del servicio con sesion activa; el agente que no obedece se termina con
 /// `TerminateProcess` solo despues del plazo del cierre ordenado.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1292,6 +1305,7 @@ fn spawn_real_agent(conn: AgentConn, frame_bytes: usize) -> RealAgent {
         local_stop,
         ui_ready: tokio::sync::watch::channel(true).1,
         ui_ready_timeout: STEP,
+        display_available: || true,
     };
     let exited = conn.exited.clone();
     let terminated = conn.terminated.clone();
@@ -1584,4 +1598,86 @@ async fn agente_real_escritor_muerto_termina_auditado() {
     h.wait_registered().await;
     let lines = h.audit_lines();
     assert_eq!(count(&lines, "agent_failed"), 1, "{lines:?}");
+}
+
+/// Agente real cuya captura falla con `reason` (la fabrica de video devuelve `Err`).
+fn spawn_agent_with_failing_video(
+    conn: AgentConn,
+    reason: String,
+) -> tokio::task::JoinHandle<agent::AgentExit> {
+    let log = Arc::new(Mutex::new(RealLog::default()));
+    let gate = gate::SessionGate::new(Box::new(RealInput(log)));
+    let (kill, local_stop) = agent::KillSwitch::new(gate.clone());
+    let video: net::VideoSourceFactory = Arc::new(move || Err(reason.clone()));
+    let cfg = agent::AgentConfig {
+        gate,
+        video,
+        keyboard_blocked: Arc::new(|| false),
+        banner: Arc::new(Mutex::new(agent::BannerInfo::default())),
+        local_stop,
+        ui_ready: tokio::sync::watch::channel(true).1,
+        ui_ready_timeout: STEP,
+        display_available: || true,
+    };
+    let exited = conn.exited.clone();
+    tokio::spawn(async move {
+        // El kill-switch vive mientras dura el agente: soltarlo antes cerraria su canal.
+        let _kill = kill;
+        let exit = agent::run_agent(conn.pipe, cfg).await;
+        exited.store(true, Ordering::SeqCst);
+        exit
+    })
+}
+
+/// Sin ninguna pantalla la captura falla con el aviso exacto: el operador lo recibe en
+/// `SessionRevoked`, el fin se audita como `agent_failed` y el agente termina.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agente_sin_pantalla_avisa_al_operador() {
+    let mut h = start().await;
+    let mut op = h.operator(&h.key.clone(), PW).await;
+    assert!(op.result.is_ok(), "{:?}", op.result.as_ref().err());
+    let conn = timeout(STEP, h.agents.recv()).await.unwrap().unwrap();
+    let terminated = conn.terminated.clone();
+    let task = spawn_agent_with_failing_video(conn, capture_win::NO_DISPLAY_OPERATOR_NOTICE.into());
+    assert_eq!(
+        revoked(&mut op).await,
+        capture_win::NO_DISPLAY_OPERATOR_NOTICE
+    );
+    let exit = timeout(STEP, task).await.unwrap().unwrap();
+    assert_eq!(
+        exit,
+        agent::AgentExit::Failed(capture_win::NO_DISPLAY_OPERATOR_NOTICE.to_string())
+    );
+    assert!(terminated.load(Ordering::SeqCst));
+    h.wait_registered().await;
+    let lines = h.audit_lines();
+    assert_eq!(count(&lines, "agent_failed"), 1, "{lines:?}");
+}
+
+/// Solo el aviso exacto llega al operador: un motivo parecido (prefijo o sufijo) u otro cualquiera
+/// del agente se muestra con el texto generico. Todos quedan auditados como `agent_failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn motivo_de_captura_distinto_del_aviso_usa_el_texto_generico() {
+    let mut h = start().await;
+    let notice = capture_win::NO_DISPLAY_OPERATOR_NOTICE;
+    let reasons = [
+        format!("x{notice}"),
+        format!("{notice}x"),
+        "DXGI: fallo".to_string(),
+    ];
+    for (i, reason) in reasons.into_iter().enumerate() {
+        let mut op = h.operator(&h.key.clone(), PW).await;
+        assert!(op.result.is_ok(), "{:?}", op.result.as_ref().err());
+        let conn = timeout(STEP, h.agents.recv()).await.unwrap().unwrap();
+        let task = spawn_agent_with_failing_video(conn, reason);
+        assert_eq!(
+            revoked(&mut op).await,
+            "El agente de sesion no esta disponible."
+        );
+        let exit = timeout(STEP, task).await.unwrap().unwrap();
+        assert!(matches!(exit, agent::AgentExit::Failed(_)), "{exit:?}");
+        h.wait_registered().await;
+        let lines = h.audit_lines();
+        assert_eq!(count(&lines, "agent_failed"), i + 1, "{lines:?}");
+    }
 }

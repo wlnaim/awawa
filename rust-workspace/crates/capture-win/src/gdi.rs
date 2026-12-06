@@ -93,6 +93,12 @@ fn enumerate_gdi_monitors() -> Result<Vec<MonitorDescriptor>, CaptureError> {
     Ok(monitors)
 }
 
+/// `true` si hay al menos una pantalla activa. Usa la misma enumeracion que `GdiBitBltCapture`;
+/// si la enumeracion falla no se afirma que falte la pantalla.
+pub fn display_available() -> bool {
+    enumerate_gdi_monitors().map_or(true, |monitors| !monitors.is_empty())
+}
+
 /// Captura por `BitBlt` del escritorio actual del proceso. Cada fotograma es completo.
 pub struct GdiBitBltCapture {
     monitors: Vec<MonitorDescriptor>,
@@ -103,9 +109,7 @@ impl GdiBitBltCapture {
     pub(crate) fn open() -> Result<Self, CaptureError> {
         let monitors = enumerate_gdi_monitors()?;
         if monitors.is_empty() {
-            return Err(CaptureError::BackendFailure(
-                "GDI: sin monitores".to_string(),
-            ));
+            return Err(CaptureError::NoDisplayAttached);
         }
         Ok(Self {
             monitors,

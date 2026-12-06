@@ -15,6 +15,7 @@ use core::ptr::{null, null_mut};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::target_session::{ConsoleState, WtsSession, pick_target_session};
 use crate::winutil::{last_error, wide, wide_path};
 
 const TOKEN_PRIMARY: i32 = 1;
@@ -55,9 +56,25 @@ struct ProcessInformation {
     dw_thread_id: u32,
 }
 
+/// `WTS_SESSION_INFOW`.
+#[repr(C)]
+struct WtsSessionInfoW {
+    session_id: u32,
+    p_win_station_name: *mut u16,
+    state: i32,
+}
+
 #[link(name = "wtsapi32")]
 unsafe extern "system" {
     fn WTSQueryUserToken(session_id: u32, ph_token: *mut *mut c_void) -> i32;
+    fn WTSEnumerateSessionsW(
+        h_server: *mut c_void,
+        reserved: u32,
+        version: u32,
+        pp_session_info: *mut *mut WtsSessionInfoW,
+        p_count: *mut u32,
+    ) -> i32;
+    fn WTSFreeMemory(p_memory: *mut c_void);
 }
 
 #[link(name = "advapi32")]
@@ -197,6 +214,45 @@ impl Drop for EnvBlock {
 pub fn active_console_session() -> u32 {
     // SAFETY: sin parametros; solo lee el estado del sistema.
     unsafe { WTSGetActiveConsoleSessionId() }
+}
+
+/// Sesion que atiende el acceso desatendido: la consola si tiene usuario; si no (servidor, equipo
+/// sin monitor, solo Escritorio Remoto), la unica sesion activa con usuario. Ver [`crate::target_session`].
+pub fn target_session() -> Option<u32> {
+    let console = ConsoleState::classify(active_console_session(), |id| {
+        query_user_token(id).map(drop).map_err(|e| match e {
+            LaunchError::QueryUserToken(code) => code,
+            _ => 0,
+        })
+    });
+    pick_target_session(console, enumerate_sessions, |id| {
+        query_user_token(id).is_ok()
+    })
+}
+
+/// Sesiones de este servidor (`WTSEnumerateSessionsW`); `None` si la enumeracion falla.
+fn enumerate_sessions() -> Option<Vec<WtsSession>> {
+    let mut info: *mut WtsSessionInfoW = null_mut();
+    let mut count = 0u32;
+    // SAFETY: `WTS_CURRENT_SERVER_HANDLE` es nulo; `info` y `count` son destinos validos.
+    if unsafe { WTSEnumerateSessionsW(null_mut(), 0, 1, &mut info, &mut count) } == 0 {
+        return None;
+    }
+    if info.is_null() {
+        return Some(Vec::new());
+    }
+    // SAFETY: tras el exito, `info` apunta a `count` estructuras validas hasta `WTSFreeMemory`.
+    let sessions = unsafe { core::slice::from_raw_parts(info, count as usize) }
+        .iter()
+        .map(|s| WtsSession {
+            id: s.session_id,
+            state: s.state,
+        })
+        .collect();
+    // SAFETY: `info` fue asignado por `WTSEnumerateSessionsW` y se libera una sola vez; `sessions`
+    // ya copio los datos y no los referencia.
+    unsafe { WTSFreeMemory(info.cast()) };
+    Some(sessions)
 }
 
 fn query_user_token(session_id: u32) -> Result<OwnedHandle, LaunchError> {

@@ -16,6 +16,8 @@ mod cascade;
 mod dxgi;
 #[cfg(windows)]
 mod gdi;
+#[cfg(windows)]
+mod remote_session;
 
 pub use cursor::{
     CURSOR_CACHE_CAPACITY, CursorBgra, CursorConvertError, CursorShape, CursorShapeCache,
@@ -31,11 +33,14 @@ pub use cascade::WindowsDesktopCapture;
 #[cfg(windows)]
 pub use dxgi::{ACCESS_LOST_BACKOFF, DxgiDesktopDuplication};
 #[cfg(windows)]
-pub use gdi::GdiBitBltCapture;
+pub use gdi::{GdiBitBltCapture, display_available};
 
 /// Aviso para el operador cuando DXGI pierde el acceso.
 pub const ACCESS_LOST_OPERATOR_NOTICE: &str =
     "Escritorio temporalmente protegido por Windows UAC / Cambio de modo de video";
+
+/// Aviso para el operador cuando el equipo no tiene ninguna pantalla activa.
+pub const NO_DISPLAY_OPERATOR_NOTICE: &str = "El equipo no tiene ninguna pantalla activa; conecte un monitor o un emulador de monitor (HDMI/DisplayPort)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyRect {
@@ -77,6 +82,8 @@ pub enum CaptureError {
     SecureDesktopOrUacActive,
     /// El monitor de escritorio/sesión no está en `Streaming` (escritorio seguro, bloqueo o sesión finalizada).
     SuspendedByDesktopState,
+    /// El equipo no tiene ninguna pantalla activa: no hay nada que capturar.
+    NoDisplayAttached,
     BackendFailure(String),
 }
 
@@ -87,6 +94,7 @@ impl CaptureError {
             CaptureError::AccessLostNeedReinit | CaptureError::SecureDesktopOrUacActive => {
                 Some(ACCESS_LOST_OPERATOR_NOTICE)
             }
+            CaptureError::NoDisplayAttached => Some(NO_DISPLAY_OPERATOR_NOTICE),
             _ => None,
         }
     }
@@ -250,6 +258,15 @@ mod tests {
             CaptureError::VisualizationNotGranted.operator_notice(),
             None
         );
+    }
+
+    #[test]
+    fn missing_display_carries_its_own_operator_notice() {
+        assert_eq!(
+            CaptureError::NoDisplayAttached.operator_notice(),
+            Some(NO_DISPLAY_OPERATOR_NOTICE)
+        );
+        assert_ne!(NO_DISPLAY_OPERATOR_NOTICE, ACCESS_LOST_OPERATOR_NOTICE);
     }
 
     #[cfg(windows)]
