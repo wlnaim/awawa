@@ -9,6 +9,7 @@ description = "Consola/Visor del Agente de Soporte que solicita control remoto m
 awawa-protocol = { path = "../awawa-protocol" }
 capture-win = { path = "../capture-win" }
 awawa-relay = { path = "../awawa-relay" }
+awawa-diag = { path = "../awawa-diag" }
 tokio = { workspace = true, features = ["macros"] }
 eframe = { workspace = true, features = ["clipboard"] }
 egui.workspace = true

@@ -453,9 +453,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "awawa-diag"
+version = "0.1.0"
+dependencies = [
+ "awawa-diag",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "awawa-host"
 version = "0.1.0"
 dependencies = [
+ "awawa-diag",
  "awawa-protocol",
  "awawa-relay",
  "capture-win",
@@ -472,6 +481,7 @@ dependencies = [
 name = "awawa-installer"
 version = "0.1.0"
 dependencies = [
+ "awawa-diag",
  "awawa-protocol",
  "awawa-service",
  "eframe",
@@ -486,6 +496,7 @@ dependencies = [
 name = "awawa-operator"
 version = "0.1.0"
 dependencies = [
+ "awawa-diag",
  "awawa-protocol",
  "awawa-relay",
  "capture-win",
@@ -537,6 +548,7 @@ name = "awawa-service"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "awawa-diag",
  "awawa-protocol",
  "awawa-relay",
  "capture-win",

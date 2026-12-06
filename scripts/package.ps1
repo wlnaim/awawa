@@ -43,6 +43,20 @@ if (-not $versionLine) { throw 'No se encontro la version en rust-workspace\Carg
 $null = $versionLine -match '^version\s*=\s*"([^"]+)"'
 $version = $Matches[1]
 
+# Diagnostico remoto: endpoint y clave publica de ingesta de diag-collector\endpoint.txt.
+# Se fijan para las DOS compilaciones (deben ser identicas). Con el archivo desactivado
+# no se fijan y la compilacion es la de siempre.
+. (Join-Path $PSScriptRoot 'Awawa-DiagEndpoint.ps1')
+$diagConfig = Read-AwawaDiagEndpointFile (Join-Path $repoRoot 'diag-collector\endpoint.txt')
+Remove-Item Env:\AWAWA_DIAG_ENDPOINT, Env:\AWAWA_DIAG_KEY -ErrorAction SilentlyContinue
+if ($diagConfig.Active) {
+    $env:AWAWA_DIAG_ENDPOINT = $diagConfig.Endpoint
+    $env:AWAWA_DIAG_KEY = $diagConfig.Key
+    Write-Host ('Diagnostico remoto: ACTIVO (' + $diagConfig.Endpoint + ')') -ForegroundColor DarkCyan
+} else {
+    Write-Host ('Diagnostico remoto: DESACTIVADO (' + $diagConfig.Reason + ')') -ForegroundColor DarkCyan
+}
+
 # Build release reproducible: las rutas absolutas de la maquina se reemplazan por
 # prefijos fijos. CARGO_ENCODED_RUSTFLAGS sustituye a los rustflags de
 # .cargo\config.toml, por eso se repiten aqui (mantener sincronizados).
@@ -160,8 +174,13 @@ try {
     Pop-Location
     Remove-Item Env:\CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
     Remove-Item Env:\AWAWA_INSTALLER_PAYLOAD -ErrorAction SilentlyContinue
+    Remove-Item Env:\AWAWA_DIAG_ENDPOINT, Env:\AWAWA_DIAG_KEY -ErrorAction SilentlyContinue
 }
 Copy-Item -LiteralPath (Join-Path $releaseDir 'awawa-installer.exe') -Destination $setupPath
+
+# Recolector externo de diagnostico, con el endpoint y la clave inyectados (o con el envio desactivado).
+$collectorPath = Join-Path $repoRoot 'dist\Awawa-Diagnostico.ps1'
+Copy-AwawaDiagCollector -Source (Join-Path $PSScriptRoot 'Awawa-Diagnostico.ps1') -Destination $collectorPath -Endpoint $diagConfig.Endpoint -Key $diagConfig.Key
 
 if ($CertThumbprint) {
     Invoke-Sign $setupPath
@@ -186,3 +205,4 @@ Write-Host ('Paquete: ' + $pkgDir) -ForegroundColor Green
 Get-Content -LiteralPath (Join-Path $pkgDir 'SHA256SUMS.txt')
 Write-Host ('Instalador: ' + $setupPath) -ForegroundColor Green
 Get-Content -LiteralPath ($setupPath + '.sha256')
+Write-Host ('Recolector de diagnostico: ' + $collectorPath + $(if ($diagConfig.Active) { ' (diagnostico remoto ACTIVO)' } else { ' (diagnostico remoto DESACTIVADO)' })) -ForegroundColor Green

@@ -95,6 +95,13 @@ struct Runner<'a> {
     outcome: Outcome,
 }
 
+/// Error de [`run_plan`]: posicion (indice base 0 en el plan) de la accion que fallo y su texto.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanError {
+    pub step: usize,
+    pub message: String,
+}
+
 /// Ejecuta `plan` en orden y se detiene en el primer error (sin deshacer lo ya hecho; el registro dice
 /// hasta donde llego y "Desinstalar" limpia).
 pub fn run_plan(
@@ -102,7 +109,7 @@ pub fn run_plan(
     sys: &mut dyn System,
     secrets: &Secrets,
     log: &mut dyn FnMut(&str),
-) -> Result<Outcome, String> {
+) -> Result<Outcome, PlanError> {
     let mut runner = Runner {
         sys,
         log,
@@ -113,7 +120,10 @@ pub fn run_plan(
         (runner.log)(&format!("[{}/{total}] {action}", i + 1));
         if let Err(e) = runner.step(action, secrets) {
             (runner.log)(&format!("    ERROR: {e}"));
-            return Err(e);
+            return Err(PlanError {
+                step: i,
+                message: e,
+            });
         }
     }
     (runner.log)("Terminado sin errores.");
@@ -604,7 +614,8 @@ mod tests {
         secrets: &Secrets,
     ) -> (Result<Outcome, String>, Vec<String>) {
         let mut lines = Vec::new();
-        let result = run_plan(plan, sys, secrets, &mut |l| lines.push(l.to_owned()));
+        let result =
+            run_plan(plan, sys, secrets, &mut |l| lines.push(l.to_owned())).map_err(|e| e.message);
         (result, lines)
     }
 
@@ -818,6 +829,26 @@ mod tests {
         assert!(result.unwrap_err().contains("dueno no confiable"));
         assert!(!sys.calls.iter().any(|c| c.contains("install --relay")));
         assert!(sys.delivered.is_empty());
+    }
+
+    #[test]
+    fn el_error_del_plan_lleva_el_indice_de_la_accion_que_fallo() {
+        let layout = Layout::for_tests();
+        let plan = host_plan(&layout, &host_opts(false)).unwrap();
+        let expected = plan
+            .iter()
+            .position(|a| matches!(a, Action::ValidateProgramFiles(_)))
+            .unwrap();
+        assert!(expected > 0, "falla en una accion intermedia");
+        let mut sys = fake_with_relay(&layout);
+        sys.fail_validation = true;
+        let err = run_plan(&plan, &mut sys, &Secrets::default(), &mut |_| {}).unwrap_err();
+        assert_eq!(err.step, expected);
+        assert!(
+            err.message.contains("dueno no confiable"),
+            "{}",
+            err.message
+        );
     }
 
     #[test]

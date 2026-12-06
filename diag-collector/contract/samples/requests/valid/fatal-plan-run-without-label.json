@@ -1,0 +1,1 @@
+{"v":1,"key":"EXAMPLE-KEY-NOT-REAL-0000","run":"a1b2c3d4e5f60718293a4b5c6d7e0010","product":"installer","version":"0.1.0","events":[{"seq":0,"t_ms":12000,"kind":"fatal","name":"plan_run","data":{"error":"Fallo la extraccion de awawa-host.exe: acceso denegado (os error 5)","location":"","thread_main":false,"action":"Extract","step":12}}]}

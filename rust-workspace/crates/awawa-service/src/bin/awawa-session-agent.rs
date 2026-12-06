@@ -63,7 +63,9 @@ fn main() {
     use capture_win::ConsentGatedCapturer;
     use input_win::{ProtectedWindowGuard, windows_input_dispatcher};
 
-    use crate::agent::{AgentConfig, BannerInfo, KillSwitch, LocalStop, open_service_pipe};
+    use crate::agent::{
+        AgentConfig, AgentExit, BannerInfo, KillSwitch, LocalStop, open_service_pipe,
+    };
     use crate::backends::{CaptureSource, protected_window_focused};
     use crate::gate::SessionGate;
     use crate::net::{VideoSource, VideoSourceFactory};
@@ -87,10 +89,19 @@ fn main() {
             std::process::exit(2);
         }
     };
+    awawa_diag::init(awawa_diag::Config {
+        product: awawa_diag::Product::SessionAgent,
+        version: env!("CARGO_PKG_VERSION"),
+        mode: awawa_diag::Mode::FailureOnly,
+        trail_dir: None,
+    });
     let pipe = match open_service_pipe(&pipe_name) {
         Ok(file) => file,
         Err(e) => {
             eprintln!("awawa-session-agent: no se pudo abrir la pipe del servicio: {e}");
+            // Aun no existe el kill-switch: no hay revocacion que preceder. Sin el nombre de la pipe.
+            awawa_diag::fatal(awawa_diag::Stage::CliParsed, &e.to_string());
+            awawa_diag::finish();
             std::process::exit(3);
         }
     };
@@ -122,7 +133,7 @@ fn main() {
     let spawned = std::thread::Builder::new()
         .name("agent-pipe".to_string())
         .spawn(move || {
-            let code = match tokio::runtime::Builder::new_multi_thread()
+            let (code, failure) = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
                 .build()
@@ -137,15 +148,47 @@ fn main() {
                         )
                     };
                     match client {
-                        Ok(client) => agent::run_agent(client, config).await.code(),
-                        Err(_) => 4,
+                        Ok(client) => {
+                            let exit = agent::run_agent(client, config).await;
+                            // Texto fijo: el motivo de `Failed` puede traer el detalle de la
+                            // captura y hoy no se imprime ni se registra en ningun lado.
+                            let failure = matches!(exit, AgentExit::Failed(_)).then_some((
+                                awawa_diag::Stage::UiReady,
+                                "el agente de sesion termino con fallo (detalle omitido)",
+                            ));
+                            (exit.code(), failure)
+                        }
+                        Err(_) => (
+                            4,
+                            Some((
+                                awawa_diag::Stage::CliParsed,
+                                "no se pudo adoptar la pipe del servicio",
+                            )),
+                        ),
                     }
                 }),
-                Err(_) => 5,
+                Err(_) => (
+                    5,
+                    Some((
+                        awawa_diag::Stage::CliParsed,
+                        "no se pudo crear el entorno asincrono del agente",
+                    )),
+                ),
             };
+            // `run_agent` ya dejo la compuerta revocada: aqui no hay revocacion que preceder.
+            if let Some((stage, text)) = failure {
+                awawa_diag::fatal(stage, text);
+            }
+            awawa_diag::finish();
             std::process::exit(code);
         });
     if spawned.is_err() {
+        // Ninguna revocacion pendiente: la sesion nunca se activa sin el hilo de la pipe.
+        awawa_diag::fatal(
+            awawa_diag::Stage::CliParsed,
+            "no se pudo crear el hilo de la pipe del agente",
+        );
+        awawa_diag::finish();
         std::process::exit(5);
     }
 
@@ -154,26 +197,28 @@ fn main() {
         ..Default::default()
     };
     let ui_kill = kill.clone();
+    awawa_diag::stage(awawa_diag::Stage::GuiInit);
     let result = eframe::run_native(
         "Awawa - sesion desatendida",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(banner::BannerApp::new(
-                &cc.egui_ctx,
-                info,
-                ui_kill,
-                gate,
-                guard,
-                ui_ready_tx,
-            )))
+            let app = banner::BannerApp::new(&cc.egui_ctx, info, ui_kill, gate, guard, ui_ready_tx);
+            // La ventana y el motor grafico ya existen y la sesion no se activa hasta que el
+            // banner pinte su primer cuadro.
+            awawa_diag::stage(awawa_diag::Stage::UiReady);
+            awawa_diag::recapture_modules();
+            Ok(Box::new(app))
         }),
     );
-    // Sin banner no hay sesion: se revoca y se deja salir al hilo de la pipe.
-    if result.is_err() {
+    // Sin banner no hay sesion: se revoca y se deja salir al hilo de la pipe. La revocacion va
+    // primero: `fatal` y `finish` pueden esperar a la red (hasta 1 s).
+    if let Err(e) = &result {
         kill.trigger(LocalStop::HotkeyUnavailable);
+        awawa_diag::fatal(awawa_diag::Stage::GuiInit, &e.to_string());
     } else {
         kill.trigger(LocalStop::KillSwitch);
     }
+    awawa_diag::finish();
     std::thread::sleep(std::time::Duration::from_secs(2));
     std::process::exit(0);
 }

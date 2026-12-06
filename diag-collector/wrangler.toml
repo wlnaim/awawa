@@ -1,0 +1,38 @@
+# Colector de diagnostico remoto de Awawa (contrato v1). Despliegue: ver README.md.
+name = "awawa-diag"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[vars]
+# Clave publica de ingesta (16 a 64 caracteres de [A-Za-z0-9_-]). NO es un secreto: solo filtra ruido.
+# Debe ser igual a la clave de diag-collector\endpoint.txt. Mientras valga el marcador, el Worker
+# rechaza todo con 400.
+INGEST_KEY = "CAMBIAR-ESTA-CLAVE-ANTES-DE-DESPLEGAR"
+# Tope diario global de eventos (se cuenta por dia UTC). Superado: 503 y no se guarda nada.
+DAILY_EVENT_CAP = "20000"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "awawa-diag"
+# Reemplazar con el id que imprime `npx wrangler d1 create awawa-diag`.
+database_id = "REEMPLAZAR-CON-EL-ID-DE-LA-BASE"
+migrations_dir = "migrations"
+
+# Limite de tasa por IP (por ubicacion de Cloudflare, aproximado). `period` solo admite 10 o 60.
+# namespace_id: entero positivo en texto, unico dentro de la cuenta; cambiarlo si ya lo usa otro Worker.
+[[ratelimits]]
+name = "RATE_LIMITER"
+namespace_id = "7301"
+
+[ratelimits.simple]
+limit = 30
+period = 60
+
+# Registros del Worker desactivados: no se conserva ningun cuerpo, cabecera ni IP.
+[observability]
+enabled = false
+
+[observability.logs]
+enabled = false
+invocation_logs = false

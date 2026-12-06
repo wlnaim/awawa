@@ -1,0 +1,5 @@
+{"fmt":1,"run":"a1b2c3d4e5f60718293a4b5c6d7e006c","product":"operator","version":"0.1.0","mode":"full"}
+{"seq":0,"t_ms":0,"kind":"start","name":"start","data":{"os_major":10,"os_minor":0,"os_build":26100,"os_product_type":"workstation","os_installation_type":"Client","os_edition":"Professional","arch":"x64","elevated":true,"rdp":false,"utc":"2026-12-05T14:03:09Z","zone_id":3,"exe_size":44040192,"missing_dlls":[]}}
+{"seq":1,"t_ms":200,"kind":"stage","name":"gui_init","data":{}}
+{"seq":2,"t_ms":600,"kind":"stage","name":"ui_ready","data":{}}
+{"seq":3,"t_ms":812,"kind":"sta

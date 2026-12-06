@@ -16,6 +16,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
+use awawa_diag::{PlanAction, Stage};
 use awawa_protocol::{RelayEntry, embedded_catalog};
 use awawa_service::admin_pipe::password_len_ok;
 use eframe::egui;
@@ -26,10 +27,48 @@ use crate::paths::Layout;
 use crate::plan::{self, Action, HostOptions, OperatorOptions, UninstallOptions};
 use crate::real::RealSystem;
 use crate::splash::{self, Splash};
-use crate::system::{Outcome, Secrets, run_plan};
+use crate::system::{Outcome, PlanError, Secrets, run_plan};
 use crate::{ipv4, payload};
 
 const TITLE: &str = "Awawa - Instalador";
+
+/// Aviso de la primera pantalla: el diagnostico remoto envia datos tecnicos (plan 4.8).
+const DIAG_NOTICE: &str = "Awawa envia datos tecnicos de diagnostico al arrancar y al fallar (sin datos personales). Ver README.";
+
+/// Tipo de la accion para el evento `plan_run` y, solo con `Run`, su etiqueta fija. Sin comodin: una
+/// variante nueva de `Action` no compila hasta decidir su correspondencia. A `awawa_diag` nunca van
+/// argumentos de comandos, rutas ni el contenido de `Secrets`.
+fn plan_action_info(action: &Action) -> (PlanAction, Option<&'static str>) {
+    match action {
+        Action::Run { label, .. } => (PlanAction::Run, Some(*label)),
+        Action::CreateInstallDir(_) => (PlanAction::CreateInstallDir, None),
+        Action::Extract { .. } => (PlanAction::Extract, None),
+        Action::ValidateProgramFiles(_) => (PlanAction::ValidateProgramFiles, None),
+        Action::CreateRelayDataDir(_) => (PlanAction::CreateRelayDataDir, None),
+        Action::CreateDir(_) => (PlanAction::CreateDir, None),
+        Action::WriteFile { .. } => (PlanAction::WriteFile, None),
+        Action::RemoveFile(_) => (PlanAction::RemoveFile, None),
+        Action::RemoveDir(_) => (PlanAction::RemoveDir, None),
+        Action::RemoveDirIfEmpty(_) => (PlanAction::RemoveDirIfEmpty, None),
+        Action::WaitForFile { .. } => (PlanAction::WaitForFile, None),
+        Action::CreateShortcut(_) => (PlanAction::CreateShortcut, None),
+        Action::RemoveService(_) => (PlanAction::RemoveService, None),
+        Action::StartService => (PlanAction::StartService, None),
+        Action::RestartService => (PlanAction::RestartService, None),
+        Action::ConfigurePassword => (PlanAction::ConfigurePassword, None),
+        Action::ReadServiceIdentity => (PlanAction::ReadServiceIdentity, None),
+        Action::WriteConnectionFile { .. } => (PlanAction::WriteConnectionFile, None),
+    }
+}
+
+/// Accion, posicion (base 0) y etiqueta del evento `plan_run` de un fallo de `run_plan`.
+fn plan_failure_event(
+    plan: &[Action],
+    error: &PlanError,
+) -> Option<(PlanAction, u32, Option<&'static str>)> {
+    let (action, label) = plan_action_info(plan.get(error.step)?);
+    Some((action, u32::try_from(error.step).unwrap_or(u32::MAX), label))
+}
 
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
@@ -45,6 +84,10 @@ pub fn run() -> eframe::Result {
         options,
         Box::new(|_cc| Ok(Box::new(InstallerApp::new()))),
     )
+}
+
+fn diag_notice(ui: &mut egui::Ui) -> egui::Response {
+    ui.label(egui::RichText::new(DIAG_NOTICE).small())
 }
 
 fn password_id() -> egui::Id {
@@ -137,6 +180,8 @@ struct InstallerApp {
     rx: Option<Receiver<WorkerMsg>>,
     result: Option<Result<Outcome, String>>,
     log_path: PathBuf,
+    /// Cuadros que ya llamaron a `ui` (para registrar `UiReady` una sola vez).
+    frames: u8,
 }
 
 impl Drop for InstallerApp {
@@ -186,7 +231,22 @@ impl InstallerApp {
             rx: None,
             result: None,
             log_path: PathBuf::new(),
+            frames: 0,
         }
+    }
+
+    /// `UiReady` y la recaptura de modulos, una sola vez: cuando ya se pinto el primer cuadro (la
+    /// segunda llamada a `ui`; en la primera se pide un segundo cuadro).
+    fn report_ui_ready(&mut self, ctx: &egui::Context) {
+        match self.frames {
+            0 => ctx.request_repaint(),
+            1 => {
+                awawa_diag::stage(Stage::UiReady);
+                awawa_diag::recapture_modules();
+            }
+            _ => {}
+        }
+        self.frames = self.frames.saturating_add(1);
     }
 
     fn selected_catalog_relay(&self) -> &'static RelayEntry {
@@ -258,8 +318,22 @@ impl InstallerApp {
                 env!("CARGO_PKG_VERSION")
             ));
             let mut sys = RealSystem::new(&layout);
+            awawa_diag::stage(Stage::PlanStart);
             let result = run_plan(&plan, &mut sys, &secrets, &mut log);
             drop(secrets);
+            let result = match result {
+                Ok(outcome) => {
+                    awawa_diag::stage(Stage::PlanDone);
+                    Ok(outcome)
+                }
+                Err(e) => {
+                    // Sin dialogo: la interfaz ya muestra el fallo.
+                    if let Some((action, step, label)) = plan_failure_event(&plan, &e) {
+                        awawa_diag::fatal_plan_run(action, step, label, &e.message);
+                    }
+                    Err(e.message)
+                }
+            };
             let _ = tx.send(WorkerMsg::Done(result));
             ctx.request_repaint();
         });
@@ -482,6 +556,8 @@ impl InstallerApp {
             self.error = None;
             self.screen = Screen::Maintenance;
         }
+        ui.add_space(10.0);
+        diag_notice(ui);
     }
 
     fn host_screen(&mut self, ui: &mut egui::Ui) {
@@ -852,6 +928,7 @@ impl InstallerApp {
 
 impl eframe::App for InstallerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.report_ui_ready(ui.ctx());
         self.poll_worker();
         if self.splash.show(ui) {
             return;
@@ -883,5 +960,117 @@ impl eframe::App for InstallerApp {
                 Screen::Finished => self.finished_screen(ui),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmdline::CommandSpec;
+    use crate::plan::HostOptions;
+    use crate::system::fake::FakeSystem;
+
+    fn run_headless(size: egui::Vec2, mut f: impl FnMut(&mut egui::Ui)) {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        // Dos pasadas: la primera inicializa las fuentes.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| f(ui));
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn el_fallo_del_plan_lleva_accion_y_posicion() {
+        let layout = Layout::for_tests();
+        let opts = HostOptions {
+            unattended: false,
+            autostart: false,
+            public_relay: "192.168.1.20:4433".into(),
+            external_relay_pin: None,
+            connection_file: Some(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into()),
+        };
+        let plan = plan::host_plan(&layout, &opts).unwrap();
+        let mut sys = FakeSystem::new();
+        sys.fail_validation = true;
+        let err = run_plan(&plan, &mut sys, &Secrets::default(), &mut |_| {}).unwrap_err();
+        let (action, step, label) = plan_failure_event(&plan, &err).unwrap();
+        assert_eq!(action, PlanAction::ValidateProgramFiles);
+        assert_eq!(step as usize, err.step);
+        assert!(step > 0, "falla en una accion intermedia");
+        assert_eq!(label, None);
+        // Una posicion fuera del plan no inventa un evento.
+        let out_of_range = PlanError {
+            step: plan.len(),
+            message: String::new(),
+        };
+        assert_eq!(plan_failure_event(&plan, &out_of_range), None);
+    }
+
+    #[test]
+    fn solo_run_lleva_etiqueta() {
+        let run = Action::Run {
+            label: "Crear regla de firewall",
+            cmd: CommandSpec::new("netsh.exe".into(), &["advfirewall"]),
+            allow_fail: false,
+        };
+        assert_eq!(
+            plan_action_info(&run),
+            (PlanAction::Run, Some("Crear regla de firewall"))
+        );
+        // `WriteFile` tiene etiqueta en el plan, pero no viaja en el evento.
+        let write = Action::WriteFile {
+            path: PathBuf::from(r"C:\x"),
+            bytes: Vec::new(),
+            label: "Escribir pin",
+        };
+        assert_eq!(plan_action_info(&write), (PlanAction::WriteFile, None));
+        assert_eq!(
+            plan_action_info(&Action::ConfigurePassword),
+            (PlanAction::ConfigurePassword, None)
+        );
+        let at_two = PlanError {
+            step: 1,
+            message: "x".into(),
+        };
+        assert_eq!(
+            plan_failure_event(&[Action::StartService, run], &at_two),
+            Some((PlanAction::Run, 1, Some("Crear regla de firewall")))
+        );
+    }
+
+    #[test]
+    fn el_aviso_cabe_en_la_primera_pantalla() {
+        for size in [[640.0, 560.0], [520.0, 440.0]] {
+            let size = egui::Vec2::from(size);
+            let mut app = InstallerApp::new();
+            let mut used = egui::Rect::NOTHING;
+            run_headless(size, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.role_screen(ui);
+                    used = ui.min_rect();
+                });
+            });
+            assert!(
+                used.right() <= size.x && used.bottom() <= size.y,
+                "la pantalla de rol desborda la ventana {size:?}: {used:?}"
+            );
+        }
+        // En el tamano inicial el aviso ocupa una sola linea.
+        let mut height = 0.0;
+        let mut line = 0.0;
+        run_headless(egui::Vec2::new(640.0, 560.0), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                height = diag_notice(ui).rect.height();
+                line = ui.text_style_height(&egui::TextStyle::Small);
+            });
+        });
+        assert!(
+            height < line * 1.5,
+            "el aviso ocupa mas de una linea: {height}"
+        );
     }
 }

@@ -603,9 +603,8 @@ mod imp {
 
         let dir = data_dir();
         let mut sinks: Vec<Box<dyn AuditSink + Send>> = Vec::new();
-        if ensure_protected_dir(&dir).is_ok()
-            && let Ok(s) = JsonLinesFileSink::open(&dir.join("audit.jsonl"))
-        {
+        let dir_ok = ensure_protected_dir(&dir).is_ok();
+        if dir_ok && let Ok(s) = JsonLinesFileSink::open(&dir.join("audit.jsonl")) {
             sinks.push(Box::new(s));
         }
         if let Ok(s) = EventLogSink::open() {
@@ -647,6 +646,30 @@ mod imp {
             0,
             0,
         );
+        // Diagnostico remoto: despues de reportar RUNNING (nada de esto retrasa al SCM) y solo si la
+        // carpeta de datos ya esta creada y validada; el crate crea `diag` dentro de ella, donde
+        // hereda su DACL. Sin esa carpeta no hay rastro: nunca se cae a la carpeta temporal de SYSTEM.
+        if dir_ok {
+            awawa_diag::init(awawa_diag::Config {
+                product: awawa_diag::Product::Service,
+                version: env!("CARGO_PKG_VERSION"),
+                mode: awawa_diag::Mode::FailureOnly,
+                trail_dir: Some(dir.join("diag")),
+            });
+            awawa_diag::stage(awawa_diag::Stage::ServiceRun);
+            // Mismos fallos de arranque que ya se imprimen o se degradan, con texto fijo.
+            if !have_audit {
+                awawa_diag::fatal(
+                    awawa_diag::Stage::ServiceRun,
+                    "sin destino de auditoria; acceso desatendido deshabilitado",
+                );
+            } else if admin_pipe.is_none() {
+                awawa_diag::fatal(
+                    awawa_diag::Stage::ServiceRun,
+                    "pipe de administracion no disponible",
+                );
+            }
+        }
         if unattended_enabled {
             let net_audit: SharedAudit = shared.clone();
             if let Some((net_tx, net)) = start_network(&dir, &store, net_audit) {
@@ -669,6 +692,8 @@ mod imp {
                 let mut fanout = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 audit(&mut fanout.0, AuditEvent::ServiceStopped, None);
                 set_status(SERVICE_STOPPED, 0, 0, 0);
+                // Despues de reportar STOPPED: el cierre del rastro no retrasa al SCM.
+                awawa_diag::finish();
                 return;
             }
         }
@@ -685,6 +710,8 @@ mod imp {
         let mut fanout = shared.lock().unwrap_or_else(PoisonError::into_inner);
         audit(&mut fanout.0, AuditEvent::ServiceStopped, None);
         set_status(SERVICE_STOPPED, 0, 0, 0);
+        // Despues de reportar STOPPED: el cierre del rastro no retrasa al SCM.
+        awawa_diag::finish();
     }
 
     fn emit(sinks: &Mutex<Fanout>, step: &TrackerStep, session_id: Option<u32>) {

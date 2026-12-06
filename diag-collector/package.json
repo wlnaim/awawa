@@ -1,0 +1,13 @@
+{
+  "name": "awawa-diag-collector",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Colector de diagnostico remoto de Awawa (Cloudflare Worker + D1), contrato v1",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

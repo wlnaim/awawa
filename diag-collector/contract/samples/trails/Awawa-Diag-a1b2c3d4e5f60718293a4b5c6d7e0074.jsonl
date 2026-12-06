@@ -1,0 +1,3 @@
+{"fmt":1,"run":"a1b2c3d4e5f60718293a4b5c6d7e0075","product":"installer","version":"0.1.0","mode":"full"}
+{"seq":0,"t_ms":0,"kind":"stage","name":"cli_parsed","data":{}}
+{"seq":1,"t_ms":1,"kind":"stage","name":"gui_init","data":{}}

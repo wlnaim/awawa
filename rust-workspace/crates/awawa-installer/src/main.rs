@@ -392,6 +392,55 @@ fn attach_parent_console() {
     }
 }
 
+/// Texto del dialogo de fallo de la interfaz. `show_fatal_dialog` agrega debajo la linea con el
+/// codigo de diagnostico.
+fn gui_failure_text(cause: &str) -> String {
+    format!(
+        "La interfaz del instalador no pudo iniciar.\n\nCausa: {cause}\n\nDicte a soporte el codigo de diagnostico que aparece abajo."
+    )
+}
+
+/// Texto del dialogo tras un panico del hilo principal.
+const GUI_PANIC_TEXT: &str =
+    "Error interno del instalador.\n\nDicte a soporte el codigo de diagnostico que aparece abajo.";
+
+/// Ruta de interfaz con diagnostico remoto: `init` solo aqui, tras interpretar los argumentos, de modo
+/// que `--dry-run`, `--list-relays` y el error de uso no crean rastros ni trafico.
+fn run_gui() -> ExitCode {
+    use awawa_diag::{Config, Mode, Product, Stage};
+
+    awawa_diag::init(Config {
+        product: Product::Installer,
+        version: env!("CARGO_PKG_VERSION"),
+        mode: Mode::Full,
+        trail_dir: None,
+    });
+    awawa_diag::stage(Stage::CliParsed);
+    awawa_diag::stage(Stage::ProbeDxgi);
+    awawa_diag::probe_dxgi();
+    awawa_diag::probe_exe_hash();
+    awawa_diag::stage(Stage::GuiInit);
+    // `app::run` es un puntero a funcion sin estado compartido: no necesita `AssertUnwindSafe`.
+    match std::panic::catch_unwind(app::run) {
+        Ok(Ok(())) => {
+            awawa_diag::finish();
+            ExitCode::SUCCESS
+        }
+        Ok(Err(e)) => {
+            let text = e.to_string();
+            let code = awawa_diag::fatal(Stage::GuiInit, &text);
+            awawa_diag::show_fatal_dialog(&gui_failure_text(&text), &code);
+            awawa_diag::finish();
+            ExitCode::FAILURE
+        }
+        Err(panic) => {
+            // El gancho de panico del crate ya registro el `fatal`; el codigo de salida no cambia.
+            awawa_diag::show_fatal_dialog(GUI_PANIC_TEXT, &awawa_diag::code());
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // Primera instruccion: las cargas dinamicas (wgpu: d3d12, dxgi, d3dcompiler_47, vulkan-1...) y las
     // diferidas de build.rs (shell32, opengl32, user32...) solo buscan en System32, nunca en la carpeta
@@ -407,10 +456,7 @@ fn main() -> ExitCode {
         }
     };
     match cli {
-        Cli::Gui => match app::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(_) => ExitCode::FAILURE,
-        },
+        Cli::Gui => run_gui(),
         Cli::ListRelays => {
             attach_parent_console();
             print!("{}", list_relays_text());
@@ -443,6 +489,18 @@ mod tests {
     #[test]
     fn sin_argumentos_abre_la_interfaz() {
         assert_eq!(parse_cli(&[]), Ok(Cli::Gui));
+    }
+
+    #[test]
+    fn el_dialogo_de_fallo_dice_la_causa_y_pide_el_codigo() {
+        let text = gui_failure_text("no se encontro ningun adaptador grafico");
+        assert!(text.contains("no pudo iniciar"));
+        assert!(text.contains("Causa: no se encontro ningun adaptador grafico"));
+        assert!(text.contains("codigo de diagnostico"));
+        // El codigo lo agrega `show_fatal_dialog`: el texto no lo duplica.
+        assert!(!text.contains("Codigo de diagnostico:"));
+        assert!(GUI_PANIC_TEXT.contains("Error interno"));
+        assert!(GUI_PANIC_TEXT.contains("codigo de diagnostico"));
     }
 
     #[test]

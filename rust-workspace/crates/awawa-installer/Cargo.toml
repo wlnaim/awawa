@@ -8,6 +8,7 @@ description = "Instalador grafico Awawa-Setup: roles Host (receptor + relay loca
 [dependencies]
 awawa-service = { path = "../awawa-service" }
 awawa-protocol = { path = "../awawa-protocol" }
+awawa-diag = { path = "../awawa-diag" }
 eframe.workspace = true
 egui.workspace = true
 zstd.workspace = true

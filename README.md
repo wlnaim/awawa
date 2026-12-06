@@ -120,6 +120,18 @@ Para firmar con Authenticode se agrega `-CertThumbprint <huella>`.
 
 Para conectar equipos en redes distintas con un relay público en un VPS Linux, consulta [docs/relay-publico.md](docs/relay-publico.md).
 
+## Diagnóstico remoto (aviso)
+
+Para saber por qué un programa de Awawa no arranca o falla, las compilaciones que traen el diagnóstico activado envían **datos técnicos** a un colector propio, sin pedir confirmación en cada ejecución.
+
+- **Qué se envía.** Versión de Windows y tipo de instalación (cliente o servidor), arquitectura, si el programa corre elevado o en Escritorio remoto, las etapas de arranque que alcanzó, códigos de error y de excepción (con el módulo y el desplazamiento de un cierre abrupto), las DLL de sistema que faltan, los adaptadores gráficos (nombre, proveedor y memoria), el tamaño y el hash SHA-256 del ejecutable, la marca de zona de descarga del ejecutable (solo el número `ZoneId`, nada más de ese flujo) y la hora UTC del arranque.
+- **Qué no se envía.** Nombre de usuario, nombre del equipo, dominio, SID, identificadores de sesión, contraseñas, códigos de verificación, claves, direcciones IP, contenido de la pantalla ni de archivos. De la línea de comandos solo se registran nombres de opciones, nunca valores. El colector tampoco guarda la dirección IP de origen. Los textos se depuran antes de enviarse y otra vez al recibirse.
+- **Desde qué programas y cuándo.** El instalador (`Awawa-Setup`), el host y el operador envían el arranque y sus etapas en cada ejecución, no solo cuando fallan. El agente de sesión y el servicio solo envían si hay un fallo. Durante una sesión de soporte ningún programa envía etapas. Además, el script opcional `scripts\Awawa-Diagnostico.ps1` (se copia como `dist\Awawa-Diagnostico.ps1`) envía los mismos tipos de datos técnicos solo cuando una persona lo ejecuta a mano en un equipo afectado.
+- **A dónde.** A un colector propio alojado en Cloudflare (un Worker con base de datos D1). La dirección se fija al empaquetar a partir de `diag-collector\endpoint.txt`; si ese archivo no trae destino, la compilación no envía nada.
+- **Sin opción para desactivarlo.** Quien recibe un paquete no puede apagar el envío desde la aplicación; lo decide quien lo empaqueta. Si el colector no responde, la aplicación funciona igual.
+
+Qué se envía exactamente, cómo se consulta y cómo se apaga: [docs/diagnostico.md](docs/diagnostico.md).
+
 ## Licencia
 
 Consulta el archivo [LICENSE](LICENSE).

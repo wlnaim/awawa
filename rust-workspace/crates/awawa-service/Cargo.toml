@@ -10,6 +10,7 @@ awawa-protocol = { path = "../awawa-protocol", features = ["session-agent"] }
 capture-win = { path = "../capture-win" }
 input-win = { path = "../input-win" }
 awawa-relay = { path = "../awawa-relay" }
+awawa-diag = { path = "../awawa-diag" }
 tokio = { workspace = true, features = ["macros", "io-util"] }
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true

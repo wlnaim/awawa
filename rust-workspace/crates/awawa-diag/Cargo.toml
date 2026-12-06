@@ -1,0 +1,25 @@
+[package]
+name = "awawa-diag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Diagnostico remoto (contrato v1 de diag-collector): rastro de etapas en disco, fallos controlados, filtro de excepciones, pendientes y envio WinHTTP"
+
+[features]
+# Solo pruebas: colector local por HTTP en 127.0.0.1 y usuario/equipo inyectados. No se activa en
+# produccion; sin llamar a sus funciones no cambia ningun comportamiento.
+test-support = []
+
+[dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+# Activa `test-support` en las pruebas (tests\ y el binario auxiliar) sin exponerla a los demas crates.
+awawa-diag = { path = ".", features = ["test-support"] }
+
+# Proceso hijo de las pruebas de integracion (fallos reales, TerminateProcess, bucle de cierres).
+[[bin]]
+name = "awawa-diag-test-child"
+path = "src/bin/awawa-diag-test-child.rs"
+required-features = ["test-support"]
+test = false

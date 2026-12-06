@@ -124,7 +124,19 @@ fn connect_relay(
     Ok(Box::new(RelayTransport::new(net)))
 }
 
-fn main() -> eframe::Result {
+/// Texto del dialogo de fallo de la interfaz. `show_fatal_dialog` agrega debajo la linea con el
+/// codigo de diagnostico.
+fn gui_failure_text(cause: &str) -> String {
+    format!(
+        "La interfaz de Awawa no pudo iniciar.\n\nCausa: {cause}\n\nDicte a soporte el codigo de diagnostico que aparece abajo."
+    )
+}
+
+/// Texto del dialogo tras un panico del hilo principal.
+const GUI_PANIC_TEXT: &str =
+    "Error interno de Awawa.\n\nDicte a soporte el codigo de diagnostico que aparece abajo.";
+
+fn run_ui() -> eframe::Result {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let guard = ProtectedWindowGuard::new();
     // Unica via de inyeccion real: el despachador con consentimiento, guardia y heartbeat.
@@ -147,9 +159,44 @@ fn main() -> eframe::Result {
                     Some(format!("{e}. {USAGE}")),
                 ),
             };
-            Ok(Box::new(HostApp::new(transport, gate, guard, notice)))
+            let app = HostApp::new(transport, gate, guard, notice);
+            // La ventana y el motor grafico ya existen; todavia no hay ninguna sesion.
+            awawa_diag::stage(awawa_diag::Stage::UiReady);
+            awawa_diag::recapture_modules();
+            Ok(Box::new(app))
         }),
     )
+}
+
+fn main() -> eframe::Result {
+    use awawa_diag::{Config, Mode, Product, Stage};
+
+    awawa_diag::init(Config {
+        product: Product::Host,
+        version: env!("CARGO_PKG_VERSION"),
+        mode: Mode::Full,
+        trail_dir: None,
+    });
+    awawa_diag::stage(Stage::GuiInit);
+    // `run_ui` es una funcion sin estado compartido: no necesita `AssertUnwindSafe`.
+    match std::panic::catch_unwind(run_ui) {
+        Ok(Ok(())) => {
+            awawa_diag::finish();
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            let text = e.to_string();
+            let code = awawa_diag::fatal(Stage::GuiInit, &text);
+            awawa_diag::show_fatal_dialog(&gui_failure_text(&text), &code);
+            awawa_diag::finish();
+            Err(e)
+        }
+        Err(panic) => {
+            // El gancho de panico del crate ya registro el `fatal`; el codigo de salida no cambia.
+            awawa_diag::show_fatal_dialog(GUI_PANIC_TEXT, &awawa_diag::code());
+            std::panic::resume_unwind(panic)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -158,6 +205,13 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn gui_failure_text_carries_the_cause_and_points_to_the_code() {
+        let text = gui_failure_text("sin adaptador grafico");
+        assert!(text.contains("Causa: sin adaptador grafico"));
+        assert!(text.ends_with("codigo de diagnostico que aparece abajo."));
     }
 
     #[test]

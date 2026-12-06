@@ -1,0 +1,23 @@
+{
+	"events": [
+		{
+			"data": {},
+			"name": "gui_init",
+			"kind": "stage",
+			"t_ms": 5,
+			"seq": 0
+		},
+		{
+			"data": {},
+			"name": "end",
+			"kind": "end",
+			"t_ms": 9,
+			"seq": 1
+		}
+	],
+	"version": "0.1.0",
+	"product": "installer",
+	"run": "a1b2c3d4e5f60718293a4b5c6d7e002a",
+	"key": "EXAMPLE-KEY-NOT-REAL-0000",
+	"v": 1
+}

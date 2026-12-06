@@ -1,0 +1,14 @@
+[
+  {"name":"under_limit","input":"hola","limit":10,"expected":"hola"},
+  {"name":"exactly_limit","input":"abcde","limit":5,"expected":"abcde"},
+  {"name":"over_limit_ascii","input":"abcdefghij","limit":5,"expected":"abcde"},
+  {"name":"empty","input":"","limit":5,"expected":""},
+  {"name":"zero_not_used_one_char","input":"ab","limit":1,"expected":"a"},
+  {"name":"bmp_multibyte_counts_one","input":"éééééé","limit":4,"expected":"éééé"},
+  {"name":"astral_counts_one_code_point","input":"abcd😀e","limit":5,"expected":"abcd😀"},
+  {"name":"astral_never_split_leaving_lone_surrogate","input":"abcd😀e","limit":4,"expected":"abcd"},
+  {"name":"astral_run","input":"😀😀😀","limit":2,"expected":"😀😀"},
+  {"name":"limit_512_error","input":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq","limit":512,"expected":"qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"},
+  {"name":"limit_32_installation_type","input":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz","limit":32,"expected":"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"},
+  {"name":"combining_mark_is_a_separate_code_point","input":"éé","limit":3,"expected":"ée"}
+]

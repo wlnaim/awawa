@@ -9,6 +9,7 @@ members = [
     "crates/awawa-service",
     "crates/awawa-relay",
     "crates/awawa-installer",
+    "crates/awawa-diag",
 ]
 
 [workspace.package]

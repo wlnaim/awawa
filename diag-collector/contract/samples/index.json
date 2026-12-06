@@ -1,0 +1,1484 @@
+{
+  "contract": 1,
+  "ingest_key": "EXAMPLE-KEY-NOT-REAL-0000",
+  "requests": [
+    {
+      "file": "requests/valid/start-installer-workstation.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 447,
+      "notes": "start de Windows 11 cliente"
+    },
+    {
+      "file": "requests/valid/start-installer-server-core.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 488,
+      "notes": "start de Windows Server Core: zone_id nulo y missing_dlls con nombres"
+    },
+    {
+      "file": "requests/valid/stages-all-and-end.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "dropped_index": [],
+      "bytes": 965,
+      "notes": "cubre los 7 nombres de stage y end"
+    },
+    {
+      "file": "requests/valid/probe-dxgi-adapters.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 405
+    },
+    {
+      "file": "requests/valid/probe-dxgi-adapters-failed.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 230,
+      "notes": "sonda fallida: adapters vacio y hr"
+    },
+    {
+      "file": "requests/valid/probe-exe-hash.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 272
+    },
+    {
+      "file": "requests/valid/probe-os-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 447,
+      "notes": "sonda os del script (misma forma que start, sin zone_id ni exe_size)"
+    },
+    {
+      "file": "requests/valid/probe-signature-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 303
+    },
+    {
+      "file": "requests/valid/probe-sac-state-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 204
+    },
+    {
+      "file": "requests/valid/probe-launch-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 247
+    },
+    {
+      "file": "requests/valid/probe-launch-skipped-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 239,
+      "notes": "sin elevacion: attempted falso, exit_code y win32_error en 0"
+    },
+    {
+      "file": "requests/valid/probe-video-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 348
+    },
+    {
+      "file": "requests/valid/probe-event-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 322
+    },
+    {
+      "file": "requests/valid/probe-pending-runs-script.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 277
+    },
+    {
+      "file": "requests/valid/fatal-gui-init.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 331
+    },
+    {
+      "file": "requests/valid/fatal-plan-run-without-label.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 339
+    },
+    {
+      "file": "requests/valid/fatal-plan-run-with-label.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 371
+    },
+    {
+      "file": "requests/valid/crash-delay-load-module-not-found.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 280,
+      "notes": "0xC06D007E: dll sin proc (proc vacio)"
+    },
+    {
+      "file": "requests/valid/crash-delay-load-proc-not-found.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 297,
+      "notes": "0xC06D007F: dll y proc"
+    },
+    {
+      "file": "requests/valid/crash-access-violation.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 248,
+      "notes": "0xC0000005 sin dll ni proc"
+    },
+    {
+      "file": "requests/valid/product-host.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "dropped_index": [],
+      "bytes": 628
+    },
+    {
+      "file": "requests/valid/product-operator.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "dropped_index": [],
+      "bytes": 632
+    },
+    {
+      "file": "requests/valid/product-session-agent.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2
+      ],
+      "dropped_index": [],
+      "bytes": 712
+    },
+    {
+      "file": "requests/valid/product-service.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2
+      ],
+      "dropped_index": [],
+      "bytes": 611
+    },
+    {
+      "file": "requests/valid/batch-typical-failure.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "dropped_index": [],
+      "bytes": 1130,
+      "notes": "lote tipico de un fallo de interfaz"
+    },
+    {
+      "file": "requests/valid/text-escapes.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 457,
+      "notes": "escapes: comillas, barra, controles; DEL, U+2028, acentos y emoji sin escapar"
+    },
+    {
+      "file": "requests/valid/text-at-limit.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "dropped_index": [],
+      "bytes": 2947,
+      "notes": "cada campo de texto con exactamente su limite en puntos de codigo; fatal.error termina en un emoji (par sustituto en el limite)"
+    },
+    {
+      "file": "requests/valid/max-events-64.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63
+      ],
+      "dropped_index": [],
+      "bytes": 4364,
+      "notes": "exactamente 64 eventos"
+    },
+    {
+      "file": "requests/valid/max-size-16384.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26
+      ],
+      "dropped_index": [],
+      "bytes": 16384,
+      "notes": "cuerpo de exactamente 16384 bytes (limite incluido)"
+    },
+    {
+      "file": "requests/invalid/body-over-16384.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 16385,
+      "notes": "identica a max-size-16384 con un byte mas: se rechaza solo por tamano"
+    },
+    {
+      "file": "requests/invalid/envelope-v-2.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 197,
+      "notes": "version del contrato distinta de 1"
+    },
+    {
+      "file": "requests/invalid/envelope-v-string.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 199,
+      "notes": "v debe ser el entero 1"
+    },
+    {
+      "file": "requests/invalid/envelope-v-missing.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 191,
+      "notes": "falta v"
+    },
+    {
+      "file": "requests/invalid/envelope-key-missing.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 163,
+      "notes": "falta key"
+    },
+    {
+      "file": "requests/invalid/envelope-key-wrong.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 194,
+      "notes": "clave distinta de la configurada en el Worker"
+    },
+    {
+      "file": "requests/invalid/envelope-key-bad-charset.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 193,
+      "notes": "clave con caracteres fuera de [A-Za-z0-9_-]"
+    },
+    {
+      "file": "requests/invalid/envelope-key-not-string.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 186,
+      "notes": "key no es texto"
+    },
+    {
+      "file": "requests/invalid/envelope-run-missing.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 156,
+      "notes": "falta run"
+    },
+    {
+      "file": "requests/invalid/envelope-run-short.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 196,
+      "notes": "run de 31 caracteres"
+    },
+    {
+      "file": "requests/invalid/envelope-run-long.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 198,
+      "notes": "run de 33 caracteres"
+    },
+    {
+      "file": "requests/invalid/envelope-run-uppercase.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 197,
+      "notes": "run en mayusculas"
+    },
+    {
+      "file": "requests/invalid/envelope-run-not-hex.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 197,
+      "notes": "run con caracter no hexadecimal"
+    },
+    {
+      "file": "requests/invalid/envelope-product-unknown.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 198,
+      "notes": "product fuera de la lista cerrada"
+    },
+    {
+      "file": "requests/invalid/envelope-product-uppercase.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 197,
+      "notes": "product distingue mayusculas"
+    },
+    {
+      "file": "requests/invalid/envelope-product-missing.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 175,
+      "notes": "falta product"
+    },
+    {
+      "file": "requests/invalid/envelope-version-missing.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 179,
+      "notes": "falta version"
+    },
+    {
+      "file": "requests/invalid/envelope-version-bad-charset.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 202,
+      "notes": "version con espacio"
+    },
+    {
+      "file": "requests/invalid/envelope-version-too-long.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 225,
+      "notes": "version de 33 caracteres"
+    },
+    {
+      "file": "requests/invalid/envelope-events-missing.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 122,
+      "notes": "falta events"
+    },
+    {
+      "file": "requests/invalid/envelope-events-empty.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 134,
+      "notes": "events vacio (se exige de 1 a 64)"
+    },
+    {
+      "file": "requests/invalid/envelope-events-not-array.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 141,
+      "notes": "events no es arreglo"
+    },
+    {
+      "file": "requests/invalid/envelope-events-65.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 4367,
+      "notes": "65 eventos"
+    },
+    {
+      "file": "requests/invalid/envelope-extra-key.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 207,
+      "notes": "clave desconocida en el sobre"
+    },
+    {
+      "file": "requests/invalid/body-malformed-json.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 60,
+      "notes": "JSON truncado"
+    },
+    {
+      "file": "requests/invalid/body-empty.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 0,
+      "notes": "cuerpo vacio"
+    },
+    {
+      "file": "requests/invalid/body-top-level-array.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 7,
+      "notes": "la raiz no es un objeto"
+    },
+    {
+      "file": "requests/invalid/body-null.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 4,
+      "notes": "la raiz no es un objeto"
+    },
+    {
+      "file": "requests/invalid/body-trailing-garbage.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 198,
+      "notes": "texto despues del JSON"
+    },
+    {
+      "file": "requests/invalid/body-invalid-utf8.json",
+      "accept": false,
+      "http": 400,
+      "stored_seq": [],
+      "dropped_index": [],
+      "bytes": 241,
+      "notes": "contiene los bytes 0xFF 0xFE: no es UTF-8 valido"
+    },
+    {
+      "file": "requests/invalid/mixed-unknown-kind-and-name.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        9
+      ],
+      "dropped_index": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "reasons": {
+        "1": "kind desconocido",
+        "2": "nombre de stage fuera de la lista",
+        "3": "nombre de probe fuera de la lista",
+        "4": "start no es un nombre de fatal valido",
+        "5": "el nombre de start es start",
+        "6": "el nombre de crash es crash",
+        "7": "el nombre de end es end",
+        "8": "los nombres distinguen mayusculas"
+      },
+      "bytes": 1078,
+      "notes": "seq 0 y 9 validos; el resto se descarta y el lote se guarda"
+    },
+    {
+      "file": "requests/invalid/mixed-invalid-data.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        30,
+        39
+      ],
+      "dropped_index": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38
+      ],
+      "reasons": {
+        "1": "stage con data no vacio",
+        "2": "start sin rdp",
+        "3": "os_major es texto",
+        "4": "os_product_type fuera de la lista",
+        "5": "arch fuera de la lista",
+        "6": "zone_id es texto",
+        "7": "utc con formato distinto",
+        "8": "nombre de dll en mayusculas",
+        "9": "18 nombres en missing_dlls",
+        "10": "clave desconocida en data",
+        "11": "os_installation_type es entero",
+        "12": "sha256 en mayusculas",
+        "13": "sha256 de 63 caracteres",
+        "14": "9 adaptadores",
+        "15": "adaptador sin software",
+        "16": "adaptador con clave extra",
+        "17": "falta adapters",
+        "18": "attempted es entero",
+        "19": "5 codigos",
+        "20": "state es booleano",
+        "21": "run en mayusculas",
+        "22": "9 controladores",
+        "23": "thread_main es texto",
+        "24": "action fuera de la lista",
+        "25": "action en un fatal que no es plan_run",
+        "26": "plan_run sin step",
+        "27": "label con una accion distinta de Run",
+        "28": "label no ASCII",
+        "29": "label con caracter de control",
+        "31": "code mayor que 4294967295",
+        "32": "offset mayor que 2^53-1",
+        "33": "crash sin module",
+        "34": "proc es entero",
+        "35": "sonda os sin utc",
+        "36": "end con data no vacio",
+        "37": "clave extra en signature",
+        "38": "event_id con fraccion"
+      },
+      "bytes": 7964,
+      "notes": "un evento valido al principio, otro en medio y otro al final; los demas fallan cada uno por una razon"
+    },
+    {
+      "file": "requests/invalid/mixed-invalid-event-shape.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        14
+      ],
+      "dropped_index": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ],
+      "reasons": {
+        "1": "clave extra en el evento",
+        "2": "falta t_ms",
+        "3": "seq negativo",
+        "4": "seq es texto",
+        "5": "seq con fraccion",
+        "6": "seq mayor que 4294967295",
+        "7": "data es arreglo",
+        "8": "data es nulo",
+        "9": "kind no es texto",
+        "10": "falta name",
+        "11": "el evento es texto",
+        "12": "el evento es nulo",
+        "13": "t_ms negativo"
+      },
+      "bytes": 946,
+      "notes": "forma del evento incorrecta (claves, tipos, rangos); solo quedan seq 0 y 14"
+    },
+    {
+      "file": "requests/invalid/all-events-invalid.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [],
+      "dropped_index": [
+        0,
+        1,
+        2
+      ],
+      "reasons": {
+        "0": "nombre fuera de la lista",
+        "1": "kind desconocido",
+        "2": "data no vacio"
+      },
+      "bytes": 314,
+      "notes": "sobre valido sin ningun evento valido: 204 y nada guardado"
+    },
+    {
+      "file": "requests/non-canonical/whitespace-and-key-order.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1
+      ],
+      "dropped_index": [],
+      "bytes": 334,
+      "notes": "claves en otro orden, tabuladores y salto de linea final: el Worker no valida el orden ni los espacios"
+    },
+    {
+      "file": "requests/non-canonical/unicode-escapes.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 266,
+      "expect_stored_text": [
+        {
+          "index": 0,
+          "path": "data.error",
+          "text": "café 😀 / x"
+        }
+      ],
+      "notes": "escapes \\u y \\/ en la entrada; el texto guardado es el decodificado"
+    },
+    {
+      "file": "requests/non-canonical/text-over-limit.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2
+      ],
+      "dropped_index": [],
+      "bytes": 1625,
+      "expect_stored_text": [
+        {
+          "index": 0,
+          "path": "data.error",
+          "chars": 512
+        },
+        {
+          "index": 0,
+          "path": "data.location",
+          "chars": 128
+        },
+        {
+          "index": 1,
+          "path": "data.os_edition",
+          "chars": 48
+        },
+        {
+          "index": 1,
+          "path": "data.os_installation_type",
+          "chars": 32
+        },
+        {
+          "index": 2,
+          "path": "data.module",
+          "chars": 64
+        }
+      ],
+      "notes": "textos por encima de su limite: no es un error, el Worker los trunca (y no descarta el evento)"
+    },
+    {
+      "file": "requests/non-canonical/text-unscrubbed.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1
+      ],
+      "dropped_index": [],
+      "bytes": 490,
+      "expect_stored_text": [
+        {
+          "index": 0,
+          "path": "data.error",
+          "text": "fallo en a.dll hacia <ip> por <account> (<sid>)"
+        },
+        {
+          "index": 1,
+          "path": "data.module",
+          "text": "nvoglv64.dll"
+        }
+      ],
+      "notes": "el Worker repite las reglas comunes de depuracion; module se reduce a nombre de archivo"
+    },
+    {
+      "file": "requests/non-canonical/dxgi-hr-without-cross-validation.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1,
+        2
+      ],
+      "dropped_index": [],
+      "bytes": 500,
+      "notes": "hr es opcional y no se valida contra adapters: se acepta adapters vacio sin hr y adapters con elementos con hr"
+    },
+    {
+      "file": "requests/non-canonical/duplicate-seq-in-request.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0,
+        1
+      ],
+      "dropped_index": [],
+      "bytes": 314,
+      "expect_stored_text": [
+        {
+          "index": 0,
+          "path": "name",
+          "text": "cli_parsed"
+        }
+      ],
+      "notes": "dos eventos con el mismo seq: gana el primero (INSERT OR IGNORE)"
+    }
+  ],
+  "trails": [
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0065.jsonl",
+      "name": "corrida completa con end",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "discard",
+      "reason": "modo full, con end y sin fatal ni crash: la corrida termino bien",
+      "has_end": true,
+      "has_fatal_or_crash": false,
+      "last_stage": "plan_done",
+      "event_count": 10,
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0066.jsonl",
+      "name": "corrida sin end, ultima etapa gui_init",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "modo full sin end: la corrida murio; se suben todos los eventos tal cual",
+      "has_end": false,
+      "has_fatal_or_crash": false,
+      "last_stage": "gui_init",
+      "event_count": 6,
+      "upload_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0066.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0067.jsonl",
+      "name": "corrida con crash de carga diferida",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "contiene crash",
+      "has_end": false,
+      "has_fatal_or_crash": true,
+      "last_stage": "gui_init",
+      "event_count": 7,
+      "upload_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0067.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006d.jsonl",
+      "name": "fallo de plan con end",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "contiene fatal: se sube aunque tenga end",
+      "has_end": true,
+      "has_fatal_or_crash": true,
+      "last_stage": "plan_start",
+      "event_count": 7,
+      "upload_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006d.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0068.jsonl",
+      "name": "failure_only sin fallo y sin end",
+      "trail_valid": true,
+      "mode": "failure_only",
+      "action": "discard",
+      "reason": "modo failure_only sin fatal ni crash: se descarta aunque no tenga end",
+      "has_end": false,
+      "has_fatal_or_crash": false,
+      "last_stage": "ui_ready",
+      "event_count": 3,
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0069.jsonl",
+      "name": "failure_only con fatal",
+      "trail_valid": true,
+      "mode": "failure_only",
+      "action": "upload",
+      "reason": "failure_only con fatal",
+      "has_end": true,
+      "has_fatal_or_crash": true,
+      "last_stage": "service_run",
+      "event_count": 4,
+      "upload_seq": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0069.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006a.jsonl",
+      "name": "failure_only con crash",
+      "trail_valid": true,
+      "mode": "failure_only",
+      "action": "upload",
+      "reason": "failure_only con crash",
+      "has_end": false,
+      "has_fatal_or_crash": true,
+      "last_stage": "gui_init",
+      "event_count": 3,
+      "upload_seq": [
+        0,
+        1,
+        2
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006a.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006b.jsonl",
+      "name": "ultima linea valida pero sin terminador",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "la ultima linea no termina en salto de linea: se ignora aunque sea JSON valido; se suben los eventos 0 a 2",
+      "has_end": false,
+      "has_fatal_or_crash": false,
+      "last_stage": "ui_ready",
+      "event_count": 3,
+      "upload_seq": [
+        0,
+        1,
+        2
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006b.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006c.jsonl",
+      "name": "ultima linea cortada a la mitad",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "ultima linea incompleta: se ignora; se suben los eventos 0 a 2",
+      "has_end": false,
+      "has_fatal_or_crash": false,
+      "last_stage": "ui_ready",
+      "event_count": 3,
+      "upload_seq": [
+        0,
+        1,
+        2
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006c.1.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006e.jsonl",
+      "name": "70 eventos: dos peticiones por cantidad",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "modo full sin end; 70 eventos se parten en lotes de 64 y 6",
+      "has_end": false,
+      "has_fatal_or_crash": false,
+      "last_stage": "plan_done",
+      "event_count": 70,
+      "upload_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        47,
+        48,
+        49,
+        50,
+        51,
+        52,
+        53,
+        54,
+        55,
+        56,
+        57,
+        58,
+        59,
+        60,
+        61,
+        62,
+        63,
+        64,
+        65,
+        66,
+        67,
+        68,
+        69
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006e.1.json",
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006e.2.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006f.jsonl",
+      "name": "40 eventos grandes: peticiones partidas por tamano",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "upload",
+      "reason": "contiene fatal; los lotes se parten al pasar de 16384 bytes antes de llegar a 64 eventos",
+      "has_end": false,
+      "has_fatal_or_crash": true,
+      "last_stage": null,
+      "event_count": 40,
+      "upload_seq": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39
+      ],
+      "requests": [
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006f.1.json",
+        "trails/expected-requests/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e006f.2.json"
+      ]
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0070.jsonl",
+      "name": "solo cabecera",
+      "trail_valid": true,
+      "mode": "full",
+      "action": "discard",
+      "reason": "cabecera valida y cero eventos: no hay nada que subir",
+      "has_end": false,
+      "has_fatal_or_crash": false,
+      "last_stage": null,
+      "event_count": 0,
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0071.jsonl",
+      "name": "cabecera con fmt 2",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "fmt distinto de 1",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0072.jsonl",
+      "name": "cabecera sin mode",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "falta mode",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0073.jsonl",
+      "name": "cabecera con mode desconocido",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "mode fuera de full | failure_only",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0074.jsonl",
+      "name": "run de la cabecera distinto del nombre de archivo",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "el run de la cabecera no coincide con el del nombre de archivo",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0076.jsonl",
+      "name": "product desconocido en la cabecera",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "product fuera de la lista",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0077.jsonl",
+      "name": "evento fuera de contrato",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "un evento no cumple el contrato (stage boot): se descarta el rastro completo",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0078.jsonl",
+      "name": "linea que no es JSON en medio",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "una linea terminada en salto de linea no es JSON: se descarta el rastro completo",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e0079.jsonl",
+      "name": "linea vacia en medio",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "una linea vacia no es un evento: se descarta el rastro completo",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e007a.jsonl",
+      "name": "cabecera con clave extra",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "clave desconocida en la cabecera",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e007b.jsonl",
+      "name": "archivo vacio",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "no hay cabecera",
+      "upload_seq": [],
+      "requests": []
+    },
+    {
+      "file": "trails/Awawa-Diag-a1b2c3d4e5f60718293a4b5c6d7e007c.jsonl",
+      "name": "cabecera sin terminador",
+      "trail_valid": false,
+      "mode": null,
+      "action": "discard",
+      "reason": "la unica linea no termina en salto de linea: se ignora y no hay cabecera",
+      "upload_seq": [],
+      "requests": []
+    }
+  ],
+  "worker_only": [
+    {
+      "file": "worker-only/lone-surrogate.json",
+      "accept": true,
+      "http": 204,
+      "stored_seq": [
+        0
+      ],
+      "dropped_index": [],
+      "bytes": 766,
+      "expect_stored_text": [
+        {
+          "index": 0,
+          "path": "data.error",
+          "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\ud800"
+        },
+        {
+          "index": 0,
+          "path": "data.location",
+          "text": "a\udc00b"
+        }
+      ],
+      "notes": "sustitutos UTF-16 sueltos (\\ud800, \\udc00): el Worker no rechaza ni sustituye; cuentan como un punto de codigo y se guardan escapados en data"
+    }
+  ]
+}

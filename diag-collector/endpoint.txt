@@ -1,0 +1,15 @@
+# Awawa - destino del diagnostico remoto (archivo publico, sin secretos)
+#
+# Formato (contrato v1, ver diag-collector\contract\README.md, seccion "endpoint.txt"):
+#   - Texto ASCII. Una linea clave=valor por entrada, sin espacios alrededor del signo =.
+#   - Las lineas vacias y las que empiezan por # (tras quitar espacios) se ignoran.
+#   - Claves reconocidas, en minusculas:
+#       endpoint=  URL https completa del POST; debe terminar en /v1/events
+#                  (sin usuario, sin consulta, sin fragmento).
+#       key=       clave publica de ingesta: de 16 a 64 caracteres de [A-Za-z0-9_-].
+#                  No es un secreto: solo filtra ruido.
+#   - Un archivo sin endpoint, sin key, con alguno invalido o repetido, o con una
+#     linea mal formada deja el diagnostico DESACTIVADO.
+#
+# Estado actual: desactivado. Las lineas endpoint= y key= se agregan despues de
+# publicar el Worker (paso de despliegue del plan).

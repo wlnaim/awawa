@@ -1,0 +1,17 @@
+advapi32.dll
+bcrypt.dll
+combase.dll
+crypt32.dll
+dwmapi.dll
+dxgi.dll
+gdi32.dll
+imm32.dll
+ole32.dll
+oleaut32.dll
+opengl32.dll
+setupapi.dll
+shell32.dll
+uiautomationcore.dll
+user32.dll
+uxtheme.dll
+ws2_32.dll

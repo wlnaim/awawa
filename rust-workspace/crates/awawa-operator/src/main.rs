@@ -102,6 +102,17 @@ fn load_host_key(path: &Path) -> Result<VerifyingKey, String> {
     form::parse_host_key(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Texto del dialogo de fallo de la interfaz. `show_fatal_dialog` agrega debajo la linea con el
+/// codigo de diagnostico.
+fn gui_failure_text(cause: &str) -> String {
+    format!(
+        "La interfaz del agente de soporte no pudo iniciar.\n\nCausa: {cause}\n\nDicte a soporte el codigo de diagnostico que aparece abajo."
+    )
+}
+
+/// Texto del dialogo tras un panico del hilo principal.
+const GUI_PANIC_TEXT: &str = "Error interno del agente de soporte.\n\nDicte a soporte el codigo de diagnostico que aparece abajo.";
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let loaded = parse_args(&args).and_then(|a| {
@@ -117,6 +128,35 @@ fn main() -> ExitCode {
         }
     };
 
+    awawa_diag::init(awawa_diag::Config {
+        product: awawa_diag::Product::Operator,
+        version: env!("CARGO_PKG_VERSION"),
+        mode: awawa_diag::Mode::Full,
+        trail_dir: None,
+    });
+    awawa_diag::stage(awawa_diag::Stage::GuiInit);
+    match std::panic::catch_unwind(move || run_ui(relay_addr, pin, host_key)) {
+        Ok(Ok(())) => {
+            awawa_diag::finish();
+            ExitCode::SUCCESS
+        }
+        Ok(Err(e)) => {
+            eprintln!("Error de interfaz: {e}");
+            let text = e.to_string();
+            let code = awawa_diag::fatal(awawa_diag::Stage::GuiInit, &text);
+            awawa_diag::show_fatal_dialog(&gui_failure_text(&text), &code);
+            awawa_diag::finish();
+            ExitCode::FAILURE
+        }
+        Err(panic) => {
+            // El gancho de panico del crate ya registro el `fatal`; el codigo de salida no cambia.
+            awawa_diag::show_fatal_dialog(GUI_PANIC_TEXT, &awawa_diag::code());
+            std::panic::resume_unwind(panic)
+        }
+    }
+}
+
+fn run_ui(relay_addr: SocketAddr, pin: RelayPin, host_key: Option<VerifyingKey>) -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         // Ctrl+C/V/X, Ctrl+Insert, Shift+Insert y Shift+Supr deben llegar al visor como teclas
@@ -129,7 +169,7 @@ fn main() -> ExitCode {
             .with_min_inner_size([640.0, 420.0]),
         ..Default::default()
     };
-    let result = eframe::run_native(
+    eframe::run_native(
         "awawa-operator",
         options,
         Box::new(move |cc| {
@@ -143,20 +183,15 @@ fn main() -> ExitCode {
                     ctx,
                 )) as Box<dyn OperatorTransport>
             });
-            Ok(Box::new(
-                app::OperatorApp::new(cc.egui_ctx.clone(), factory)
-                    .with_host_key_fingerprint(fingerprint)
-                    .with_splash(),
-            ))
+            let app = app::OperatorApp::new(cc.egui_ctx.clone(), factory)
+                .with_host_key_fingerprint(fingerprint)
+                .with_splash();
+            // La ventana y el motor grafico ya existen; todavia no hay ninguna sesion.
+            awawa_diag::stage(awawa_diag::Stage::UiReady);
+            awawa_diag::recapture_modules();
+            Ok(Box::new(app))
         }),
-    );
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Error de interfaz: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    )
 }
 
 #[cfg(test)]
@@ -165,6 +200,13 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn gui_failure_text_carries_the_cause_and_points_to_the_code() {
+        let text = gui_failure_text("sin adaptador grafico");
+        assert!(text.contains("Causa: sin adaptador grafico"));
+        assert!(text.ends_with("codigo de diagnostico que aparece abajo."));
     }
 
     #[test]

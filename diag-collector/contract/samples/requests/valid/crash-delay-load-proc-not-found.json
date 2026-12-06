@@ -1,0 +1,1 @@
+{"v":1,"key":"EXAMPLE-KEY-NOT-REAL-0000","run":"a1b2c3d4e5f60718293a4b5c6d7e0013","product":"installer","version":"0.1.0","events":[{"seq":0,"t_ms":225,"kind":"crash","name":"crash","data":{"code":3228369023,"offset":512345,"module":"KERNELBASE.dll","dll":"user32.dll","proc":"CreateWindowExW"}}]}

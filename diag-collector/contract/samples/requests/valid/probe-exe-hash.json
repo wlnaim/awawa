@@ -1,0 +1,1 @@
+{"v":1,"key":"EXAMPLE-KEY-NOT-REAL-0000","run":"a1b2c3d4e5f60718293a4b5c6d7e0006","product":"installer","version":"0.1.0","events":[{"seq":0,"t_ms":210,"kind":"probe","name":"exe_hash","data":{"sha256":"8e3ff548554b2c5bb9856e1110d0fd8c1730abb40eb904914e8be9f2d153a625"}}]}
