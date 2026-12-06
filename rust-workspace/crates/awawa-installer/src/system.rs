@@ -579,7 +579,7 @@ mod tests {
             autostart: false,
             public_relay: "192.168.1.20:4433".into(),
             external_relay_pin: None,
-            connection_file: r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into(),
+            connection_file: Some(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into()),
         }
     }
 
@@ -656,7 +656,10 @@ mod tests {
 
         let host = outcome.host.clone().unwrap();
         assert_eq!(host.id, Some(987_654_321));
-        let file = sys.files.get(&host_opts(true).connection_file).unwrap();
+        let file = sys
+            .files
+            .get(host_opts(true).connection_file.as_ref().unwrap())
+            .unwrap();
         let parsed = ConnectionInfo::parse(file).unwrap();
         assert_eq!(parsed.relay_addr, "192.168.1.20:4433");
         assert_eq!(parsed.relay_pin, sample_pin());
@@ -704,9 +707,12 @@ mod tests {
         let outcome = result.unwrap();
         assert!(outcome.host.is_none());
         assert!(!sys.calls.iter().any(|c| c.starts_with("admin_request")));
-        let parsed =
-            ConnectionInfo::parse(sys.files.get(&host_opts(false).connection_file).unwrap())
-                .unwrap();
+        let parsed = ConnectionInfo::parse(
+            sys.files
+                .get(host_opts(false).connection_file.as_ref().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         assert!(parsed.host.is_none());
         assert!(lines.last().unwrap().contains("Terminado"));
         // La regla de firewall se crea con la ruta exacta del relay.
@@ -773,8 +779,12 @@ mod tests {
                 unattended
             );
             // El .rrs lleva la direccion externa y el pin de conexion\.
-            let parsed =
-                ConnectionInfo::parse(sys.files.get(&opts.connection_file).unwrap()).unwrap();
+            let parsed = ConnectionInfo::parse(
+                sys.files
+                    .get(opts.connection_file.as_ref().unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(parsed.relay_addr, "203.0.113.10:4433");
             assert_eq!(parsed.relay_pin, sample_pin());
             assert_eq!(parsed.host.is_some(), unattended);
@@ -792,7 +802,10 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.contains("no aparecio"), "{err}");
         assert!(lines.last().unwrap().contains("ERROR"));
-        assert!(!sys.files.contains_key(&host_opts(false).connection_file));
+        assert!(
+            !sys.files
+                .contains_key(host_opts(false).connection_file.as_ref().unwrap())
+        );
     }
 
     #[test]

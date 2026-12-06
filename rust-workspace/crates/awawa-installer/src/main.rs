@@ -43,19 +43,21 @@ use connection::ConnectionInfo;
 use paths::Layout;
 use plan::{HostOptions, OperatorOptions, UninstallOptions};
 
-const USAGE: &str = "uso: awawa-installer [--dry-run (--host [--unattended] [--autostart] [--ip <IPv4|nombre> | --relay <host:puerto> --relay-pin <relay-cert.der>] [--out <archivo.rrs>] | --operator (--connection <archivo.rrs> | --relay <ip:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]) | --uninstall [--remove-data])]";
+const USAGE: &str = "uso: awawa-installer [--list-relays | --dry-run (--host [--unattended] [--autostart] [--relay-id <ID> | --ip <IPv4|nombre> | --relay <host:puerto> --relay-pin <relay-cert.der>] [--out <archivo.rrs>] | --operator (--relay-id <ID> [--host-key <archivo>] | --connection <archivo.rrs> | --relay <ip:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]) | --uninstall [--remove-data])]";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RoleArgs {
     Host {
         unattended: bool,
         autostart: bool,
+        relay_id: Option<String>,
         ip: Option<String>,
         relay: Option<String>,
         relay_pin: Option<PathBuf>,
         out: Option<PathBuf>,
     },
     Operator {
+        relay_id: Option<String>,
         connection: Option<PathBuf>,
         relay: Option<String>,
         pin: Option<PathBuf>,
@@ -69,6 +71,7 @@ enum RoleArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cli {
     Gui,
+    ListRelays,
     DryRun(RoleArgs),
 }
 
@@ -76,20 +79,25 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
     if args.is_empty() {
         return Ok(Cli::Gui);
     }
+    if args.len() == 1 && args[0] == "--list-relays" {
+        return Ok(Cli::ListRelays);
+    }
     let mut it = args.iter();
     if it.next().map(String::as_str) != Some("--dry-run") {
-        return Err("solo se admite --dry-run como primer argumento".into());
+        return Err("solo se admite --dry-run o --list-relays como primer argumento".into());
     }
     let mut role = match it.next().map(String::as_str) {
         Some("--host") => RoleArgs::Host {
             unattended: false,
             autostart: false,
+            relay_id: None,
             ip: None,
             relay: None,
             relay_pin: None,
             out: None,
         },
         Some("--operator") => RoleArgs::Operator {
+            relay_id: None,
             connection: None,
             relay: None,
             pin: None,
@@ -107,10 +115,12 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         match (&mut role, flag.as_str()) {
             (RoleArgs::Host { unattended, .. }, "--unattended") => *unattended = true,
             (RoleArgs::Host { autostart, .. }, "--autostart") => *autostart = true,
+            (RoleArgs::Host { relay_id, .. }, "--relay-id") => *relay_id = Some(value()?),
             (RoleArgs::Host { ip, .. }, "--ip") => *ip = Some(value()?),
             (RoleArgs::Host { relay, .. }, "--relay") => *relay = Some(value()?),
             (RoleArgs::Host { relay_pin, .. }, "--relay-pin") => *relay_pin = Some(value()?.into()),
             (RoleArgs::Host { out, .. }, "--out") => *out = Some(value()?.into()),
+            (RoleArgs::Operator { relay_id, .. }, "--relay-id") => *relay_id = Some(value()?),
             (RoleArgs::Operator { connection, .. }, "--connection") => {
                 *connection = Some(value()?.into());
             }
@@ -124,13 +134,24 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         }
     }
     if let RoleArgs::Operator {
-        connection, relay, ..
+        relay_id,
+        connection,
+        relay,
+        ..
     } = &role
-        && connection.is_some() == relay.is_some()
     {
-        return Err("--operator necesita --connection o bien --relay y --relay-pin".into());
+        let sources = usize::from(relay_id.is_some())
+            + usize::from(connection.is_some())
+            + usize::from(relay.is_some());
+        if sources != 1 {
+            return Err(
+                "--operator necesita exactamente una fuente: --relay-id, --connection o bien --relay y --relay-pin"
+                    .into(),
+            );
+        }
     }
     if let RoleArgs::Host {
+        relay_id,
         ip,
         relay,
         relay_pin,
@@ -143,13 +164,74 @@ fn parse_cli(args: &[String]) -> Result<Cli, String> {
         if relay.is_some() && ip.is_some() {
             return Err("--relay no se combina con --ip".into());
         }
+        if relay_id.is_some() && (ip.is_some() || relay.is_some() || relay_pin.is_some()) {
+            return Err("--relay-id no se combina con --ip, --relay ni --relay-pin".into());
+        }
     }
     Ok(Cli::DryRun(role))
+}
+
+fn catalog_relay(id: &str) -> Result<&'static awawa_protocol::RelayEntry, String> {
+    let entry = awawa_protocol::embedded_catalog()
+        .find(id)
+        .ok_or_else(|| format!("relay desconocido en el catalogo: {id}"))?;
+    if !entry.active {
+        return Err(format!("el relay {id} no esta activo en el catalogo"));
+    }
+    Ok(entry)
+}
+
+fn catalog_connection(
+    entry: &awawa_protocol::RelayEntry,
+    host_key_path: Option<&std::path::Path>,
+) -> Result<ConnectionInfo, String> {
+    let host = match host_key_path {
+        Some(path) => {
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let key: [u8; connection::HOST_KEY_LEN] = bytes
+                .try_into()
+                .map_err(|_| "la clave del host debe tener exactamente 32 bytes".to_string())?;
+            Some(connection::HostIdentity { id: None, key })
+        }
+        None => None,
+    };
+    let info = ConnectionInfo {
+        relay_addr: entry.addr.clone(),
+        relay_pin: entry.primary_pin().to_vec(),
+        host,
+    };
+    info.validate()?;
+    Ok(info)
+}
+
+fn list_relays_text() -> String {
+    let cat = awawa_protocol::embedded_catalog();
+    let mut out = format!("Catalogo de relays de Awawa (revision {})\n", cat.revision);
+    for r in &cat.relays {
+        out.push_str(&format!(
+            "- {} | {} | {} | activo={} | defecto={} | huella={}\n",
+            r.id,
+            r.display_label(),
+            r.addr,
+            si_no(r.active),
+            si_no(r.is_default),
+            r.pin_fingerprint()
+        ));
+    }
+    out
 }
 
 /// Datos de conexion del rol operador desde la linea de comandos (solo lectura de archivos).
 fn operator_connection(role: &RoleArgs) -> Result<ConnectionInfo, String> {
     match role {
+        RoleArgs::Operator {
+            relay_id: Some(id),
+            host_key,
+            ..
+        } => {
+            let entry = catalog_relay(id)?;
+            catalog_connection(entry, host_key.as_deref())
+        }
         RoleArgs::Operator {
             connection: Some(file),
             ..
@@ -183,13 +265,18 @@ fn dry_run_text(role: &RoleArgs, layout: &Layout) -> Result<String, String> {
         RoleArgs::Host {
             unattended,
             autostart,
+            relay_id,
             ip,
             relay,
             relay_pin,
             out: file,
         } => {
-            let external = match (relay, relay_pin) {
-                (Some(relay), Some(pin)) => Some(connection::from_files(
+            let external = match (relay_id, relay, relay_pin) {
+                (Some(id), _, _) => {
+                    let entry = catalog_relay(id)?;
+                    Some(catalog_connection(entry, None)?)
+                }
+                (None, Some(relay), Some(pin)) => Some(connection::from_files(
                     &plan::public_relay_addr(relay)?,
                     pin,
                     None,
@@ -203,6 +290,14 @@ fn dry_run_text(role: &RoleArgs, layout: &Layout) -> Result<String, String> {
                     .map(|ip| ip.to_string())
                     .unwrap_or_else(|| "127.0.0.1".into()),
             };
+            let connection_file = if relay_id.is_some() {
+                file.clone()
+            } else {
+                Some(
+                    file.clone()
+                        .unwrap_or_else(|| layout.default_connection_file()),
+                )
+            };
             let opts = HostOptions {
                 unattended: *unattended,
                 autostart: *autostart,
@@ -211,9 +306,7 @@ fn dry_run_text(role: &RoleArgs, layout: &Layout) -> Result<String, String> {
                     None => plan::public_relay_addr(&host)?,
                 },
                 external_relay_pin: external.as_ref().map(|info| info.relay_pin.clone()),
-                connection_file: file
-                    .clone()
-                    .unwrap_or_else(|| layout.default_connection_file()),
+                connection_file,
             };
             out.push_str(&format!(
                 "Rol: Equipo que recibe soporte (Host). Desatendido: {}. Al iniciar sesion: {}.\n",
@@ -318,6 +411,11 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(_) => ExitCode::FAILURE,
         },
+        Cli::ListRelays => {
+            attach_parent_console();
+            print!("{}", list_relays_text());
+            ExitCode::SUCCESS
+        }
         Cli::DryRun(role) => {
             attach_parent_console();
             match Layout::detect().and_then(|layout| dry_run_text(&role, &layout)) {
@@ -360,6 +458,7 @@ mod tests {
             Ok(Cli::DryRun(RoleArgs::Host {
                 unattended: true,
                 autostart: false,
+                relay_id: None,
                 ip: Some("10.0.0.2".into()),
                 relay: None,
                 relay_pin: None,
@@ -379,11 +478,37 @@ mod tests {
             Ok(Cli::DryRun(RoleArgs::Host {
                 unattended: true,
                 autostart: false,
+                relay_id: None,
                 ip: None,
                 relay: Some("203.0.113.10:4433".into()),
                 relay_pin: Some("relay-cert.der".into()),
                 out: None
             }))
+        );
+        assert_eq!(parse_cli(&args(&["--list-relays"])), Ok(Cli::ListRelays));
+        assert_eq!(
+            parse_cli(&args(&["--dry-run", "--host", "--relay-id", "A1"])),
+            Ok(Cli::DryRun(RoleArgs::Host {
+                unattended: false,
+                autostart: false,
+                relay_id: Some("A1".into()),
+                ip: None,
+                relay: None,
+                relay_pin: None,
+                out: None
+            }))
+        );
+        assert!(parse_cli(&args(&["--dry-run", "--operator", "--relay-id", "A1"])).is_ok());
+        assert!(
+            parse_cli(&args(&[
+                "--dry-run",
+                "--host",
+                "--relay-id",
+                "A1",
+                "--ip",
+                "10.0.0.2"
+            ]))
+            .is_err()
         );
         assert_eq!(
             parse_cli(&args(&["--dry-run", "--uninstall", "--remove-data"])),
@@ -434,6 +559,7 @@ mod tests {
             &RoleArgs::Host {
                 unattended: true,
                 autostart: true,
+                relay_id: None,
                 ip: Some("192.168.1.20".into()),
                 relay: None,
                 relay_pin: None,
@@ -457,6 +583,7 @@ mod tests {
         let role = |relay: &str, pin: &std::path::Path| RoleArgs::Host {
             unattended: true,
             autostart: false,
+            relay_id: None,
             ip: None,
             relay: Some(relay.into()),
             relay_pin: Some(pin.to_path_buf()),
@@ -477,5 +604,40 @@ mod tests {
         assert!(!text.contains("IPv4 detectadas"));
         assert!(bad_addr.is_err());
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn dry_run_con_catalogo_a1_para_host_y_operador() {
+        let layout = Layout::for_tests();
+        let host_text = dry_run_text(
+            &RoleArgs::Host {
+                unattended: false,
+                autostart: false,
+                relay_id: Some("A1".into()),
+                ip: None,
+                relay: None,
+                relay_pin: None,
+                out: None,
+            },
+            &layout,
+        )
+        .unwrap();
+        assert!(host_text.contains("35.211.161.155:4433"));
+        assert!(!host_text.contains("Escribir archivo de conexion"));
+        assert!(!host_text.contains("Extraer awawa-relay.exe"));
+
+        let op_text = dry_run_text(
+            &RoleArgs::Operator {
+                relay_id: Some("A1".into()),
+                connection: None,
+                relay: None,
+                pin: None,
+                host_key: None,
+            },
+            &layout,
+        )
+        .unwrap();
+        assert!(op_text.contains("35.211.161.155:4433"));
+        assert!(op_text.contains("Extraer awawa-operator.exe"));
     }
 }

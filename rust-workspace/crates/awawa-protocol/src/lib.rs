@@ -25,6 +25,7 @@ pub mod geometry;
 pub mod handshake;
 pub mod input_safety;
 pub mod messages;
+pub mod relay_catalog;
 pub mod secure_channel;
 pub mod unattended;
 pub mod unattended_channel;
@@ -54,6 +55,10 @@ pub use handshake::{
 };
 pub use input_safety::ActiveInputTracker;
 pub use messages::{ButtonState, KeyState, MouseButton, RemoteInputCommand, ScopedCapabilities};
+pub use relay_catalog::{
+    CATALOG_HEADER, EMBEDDED_CATALOG_TEXT, RelayCatalog, RelayEntry, RoutedSessionId,
+    embedded_catalog, parse_routed_session_id,
+};
 pub use secure_channel::{ChannelError, Direction, SecureChannel};
 pub use unattended::{
     AuthThrottle, KdfError, PRODUCTION_PBKDF2_ITERATIONS, PasswordKdf, PasswordVerifierRecord,

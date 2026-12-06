@@ -19,6 +19,14 @@ $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $workspace = Join-Path $repoRoot 'rust-workspace'
+$catalogPath = Join-Path $repoRoot 'relays\catalog.txt'
+if (-not (Test-Path -LiteralPath $catalogPath)) {
+    throw ('Falta el catalogo de relays: ' + $catalogPath)
+}
+$catalogLines = Get-Content -LiteralPath $catalogPath
+$revLine = $catalogLines | Where-Object { $_ -match '^revision=' } | Select-Object -First 1
+$relayIds = @($catalogLines | Where-Object { $_ -match '^id=' } | ForEach-Object { ($_ -split '=', 2)[1].Trim() })
+Write-Host ('Catalogo de relays: ' + $revLine + ' | relays=[' + ($relayIds -join ', ') + ']') -ForegroundColor DarkCyan
 $exeNames = @(
     'awawa-host.exe', 'awawa-operator.exe', 'awawa-relay.exe',
     'awawa-service.exe', 'awawa-admin.exe', 'awawa-session-agent.exe'

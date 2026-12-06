@@ -53,6 +53,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AWAWA_INSTALLER_PAYLOAD");
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let catalog = manifest_dir.join("../../../relays/catalog.txt");
+    println!("cargo:rerun-if-changed={}", catalog.display());
+    let catalog_text = fs::read_to_string(&catalog)
+        .unwrap_or_else(|e| panic!("no se pudo leer {}: {e}", catalog.display()));
+    assert!(
+        catalog_text.starts_with("Awawa-Relays 1"),
+        "{} no tiene cabecera valida 'Awawa-Relays 1'",
+        catalog.display()
+    );
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
 
     let mut code = String::from("pub static FILES: &[PayloadFile] = &[\n");

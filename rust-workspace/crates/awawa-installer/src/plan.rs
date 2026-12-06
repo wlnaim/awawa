@@ -58,8 +58,8 @@ pub struct HostOptions {
     /// `None`: relay local en este equipo. `Some(DER de relay-cert.der)`: relay publico externo; no se
     /// instala relay local y se retira el de una instalacion previa.
     pub external_relay_pin: Option<Vec<u8>>,
-    /// Destino del archivo de conexion.
-    pub connection_file: PathBuf,
+    /// Destino del archivo de conexion (`None` si se usa un relay del catalogo sin exportar `.rrs`).
+    pub connection_file: Option<PathBuf>,
 }
 
 /// Opciones del rol "Agente de soporte (operador)".
@@ -370,7 +370,9 @@ fn delete_firewall_rule(layout: &Layout, allow_fail: bool) -> Action {
 /// validar la carpeta, para que un fallo temprano no deje el equipo sin relay).
 pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, String> {
     check_relay_addr(&opts.public_relay)?;
-    path_arg(&opts.connection_file)?;
+    if let Some(conn_file) = &opts.connection_file {
+        path_arg(conn_file)?;
+    }
     let external = opts.external_relay_pin.as_deref();
     if let Some(der) = external {
         validate_pin(der)?;
@@ -533,11 +535,13 @@ pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, Str
         plan.push(Action::ReadServiceIdentity);
     }
 
-    plan.push(Action::WriteConnectionFile {
-        path: opts.connection_file.clone(),
-        relay: opts.public_relay.clone(),
-        pin,
-    });
+    if let Some(conn_file) = &opts.connection_file {
+        plan.push(Action::WriteConnectionFile {
+            path: conn_file.clone(),
+            relay: opts.public_relay.clone(),
+            pin,
+        });
+    }
     Ok(plan)
 }
 
@@ -660,7 +664,7 @@ mod tests {
             autostart,
             public_relay: "192.168.1.20:4433".into(),
             external_relay_pin: None,
-            connection_file: r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into(),
+            connection_file: Some(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into()),
         }
     }
 
@@ -782,8 +786,21 @@ mod tests {
         opts.public_relay = "1.2.3.4:4433 & calc".into();
         assert!(host_plan(&layout, &opts).is_err());
         let mut opts = host_opts(false, false);
-        opts.connection_file = "relativo.rrs".into();
+        opts.connection_file = Some("relativo.rrs".into());
         assert!(host_plan(&layout, &opts).is_err());
+    }
+
+    #[test]
+    fn host_externo_sin_archivo_de_conexion_omite_rrs() {
+        let layout = Layout::for_tests();
+        let mut opts = external_opts(false, false);
+        opts.connection_file = None;
+        let plan = host_plan(&layout, &opts).unwrap();
+        assert!(
+            !plan
+                .iter()
+                .any(|a| matches!(a, Action::WriteConnectionFile { .. }))
+        );
     }
 
     fn position(plan: &[Action], pred: impl Fn(&Action) -> bool) -> usize {

@@ -140,19 +140,16 @@ pub fn sanitize_agent_name(raw: &str) -> String {
     sanitize_text(raw, MAX_NAME_CHARS)
 }
 
-/// Valida el formulario completo. El ID solo admite digitos, espacios y guiones.
+/// Valida el formulario completo. El ID admite 9 digitos (`XXX-XXX-XXX`) con prefijo opcional de
+/// relay (`A1/XXX-XXX-XXX`), espacios y guiones.
 pub fn validate(input: &FormInput) -> Result<ConnectionParams, FormError> {
     let id_text = input.session_id.trim();
     if id_text.is_empty() {
         return Err(FormError::IdEmpty);
     }
-    if !id_text
-        .chars()
-        .all(|c| c.is_ascii_digit() || c == '-' || c.is_ascii_whitespace())
-    {
-        return Err(FormError::IdInvalid);
-    }
-    let session_id = SessionId::parse(id_text).map_err(|_| FormError::IdInvalid)?;
+    let routed =
+        awawa_protocol::parse_routed_session_id(id_text).map_err(|_| FormError::IdInvalid)?;
+    let session_id = routed.session_id;
 
     // Bajo demanda la contrasena se normaliza (espacios y guiones no cuentan); la desatendida se
     // envia tal como se escribio, asi que solo se rechaza la vacia.
@@ -422,5 +419,17 @@ mod tests {
             format_fingerprint(&[0x01, 0x02, 0xab, 0xcd, 0xef, 0x00, 0x10, 0xff]),
             "0102-abcd-ef00-10ff"
         );
+    }
+
+    #[test]
+    fn accepts_optional_relay_prefix_in_session_id() {
+        let input = FormInput {
+            mode: ConnectMode::OnDemand,
+            session_id: "A1/482-910-337".into(),
+            password: "abcd-efgh".into(),
+            agent_name: "Soporte".into(),
+        };
+        let params = validate(&input).unwrap();
+        assert_eq!(params.session_id.formatted(), "482-910-337");
     }
 }
