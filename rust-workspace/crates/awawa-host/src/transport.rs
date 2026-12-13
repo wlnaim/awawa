@@ -12,7 +12,7 @@
 //! codigo SAS y los permisos. La unica salida exitosa es `PendingLocalConsent`: autenticar nunca
 //! inicia el control.
 //!
-//! Sin `--relay`/`--relay-pin` validos el host queda con `DisconnectedTransport` (relay no
+//! Sin `--relay`/`--relay-secret` validos el host queda con `DisconnectedTransport` (relay no
 //! conectado). El transporte simulado existe solo en las pruebas.
 
 #[cfg(test)]
@@ -140,7 +140,7 @@ impl HostTransport for RelayTransport {
     }
 }
 
-/// Transporte inexistente: faltan `--relay`/`--relay-pin` o no son validos.
+/// Transporte inexistente: faltan `--relay`/`--relay-secret` o no son validos.
 #[derive(Debug, Default)]
 pub struct DisconnectedTransport {
     announced: bool,

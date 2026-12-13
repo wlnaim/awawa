@@ -39,6 +39,7 @@ pub use ed25519_dalek::{SigningKey, VerifyingKey};
 
 use crate::credentials::{CredentialsError, PASSWORD_ALPHABET, fill_os_random};
 use crate::handshake::SasCode;
+use crate::pake_core::WireKdfParams;
 use crate::secure_channel::{ChannelError, Direction, SecureChannel};
 use crate::unattended::{UnattendedAuthorization, UnattendedError};
 use crate::video_channel::{VideoOpener, VideoSealer};
@@ -72,6 +73,12 @@ pub enum UnattendedHelloReply {
     },
     /// El servicio solo habla `supported`. No es un fallo de contraseña ni cuenta como intento.
     UnsupportedProtocolVersion { supported: u16 },
+    /// Desafío PAKE sobre la clave derivada (protocolo desatendido v2).
+    DerivedKeyChallenge {
+        kdf: WireKdfParams,
+        salt: [u8; 16],
+        spake_msg: Vec<u8>,
+    },
 }
 
 /// Contenido del primer registro cifrado del operador. Solo existe dentro del canal.
@@ -133,6 +140,12 @@ pub enum UnattendedChannelError {
     Malformed,
     /// La firma no verifica con la clave fijada del servicio.
     InvalidSignature,
+    /// El servicio no demostró conocer la clave derivada en desatendido v2.
+    HostConfirmationFailed,
+    /// Parámetros de KDF recibidos fuera de la política permitida.
+    InvalidKdfParameters,
+    /// Error del proveedor de KDF al derivar la clave en el operador.
+    KdfFailed,
     /// El intercambio X25519 dio un secreto no contributivo (punto de orden bajo).
     NonContributoryKeyExchange,
     /// Autenticación rechazada por el servicio (respuesta genérica).
@@ -341,6 +354,9 @@ impl OperatorUnattendedHandshake {
                 service_ephemeral,
                 signature,
             } => (service_ephemeral, signature),
+            UnattendedHelloReply::DerivedKeyChallenge { .. } => {
+                return Err(UnattendedChannelError::Malformed);
+            }
         };
         let signature = Signature::from_slice(signature)
             .map_err(|_| UnattendedChannelError::InvalidSignature)?;

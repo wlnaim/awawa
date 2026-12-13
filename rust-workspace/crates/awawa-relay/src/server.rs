@@ -34,6 +34,10 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use awawa_protocol::{
+    RELAY_TLS_EXPORTER_CONTEXT, RELAY_TLS_EXPORTER_LABEL, RelayAuthChallengeReply,
+    RelayAuthConfirm, RelayAuthHello, RelayServerAuth, RelayServerOutcome,
+};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream, TransportConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -41,8 +45,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
+use crate::auth::RelayAuthVerifier;
 use crate::identity::RelayIdentity;
-use crate::limiter::{IpLimiter, RelayClock};
+use crate::limiter::{AuthLimitConfig, AuthLimiter, IpLimiter, RelayClock};
 use crate::protocol::{
     ALPN, ClientRequest, MAX_VIDEO_STREAMS, RelayError, RelayResponse, SLOT_TTL, StreamError,
     is_valid_session_id, read_message, write_message,
@@ -85,6 +90,16 @@ pub struct RelayConfig {
     pub max_slots: usize,
     /// Tiempo maximo para recibir la peticion inicial y para escribir las respuestas de senalizacion.
     pub request_timeout: Duration,
+    /// Intercambios de autenticacion en curso maximos por origen (IPv4 exacta o IPv6 /64).
+    pub max_auth_inflight_per_origin: usize,
+    /// Intercambios de autenticacion en curso maximos en total.
+    pub max_auth_inflight_total: usize,
+    /// Fallos de vuelo 3 en `auth_throttle_window` antes de limitar el origen.
+    pub auth_failures_per_minute: usize,
+    /// Ventana de conteo de fallos y duracion de la limitacion por origen.
+    pub auth_throttle_window: Duration,
+    /// Espaciado entre intercambios cuando un origen esta limitado por fallos.
+    pub auth_throttle_spacing: Duration,
     /// Reloj de los limitadores (manual en pruebas).
     pub clock: RelayClock,
     /// Observador de bytes retransmitidos (solo pruebas).
@@ -101,6 +116,11 @@ impl Default for RelayConfig {
             register_attempts_per_minute: NonZeroU32::new(30).expect("30 no es cero"),
             max_slots: 10_000,
             request_timeout: Duration::from_secs(10),
+            max_auth_inflight_per_origin: 8,
+            max_auth_inflight_total: 128,
+            auth_failures_per_minute: 10,
+            auth_throttle_window: Duration::from_secs(60),
+            auth_throttle_spacing: Duration::from_secs(5),
             clock: RelayClock::system(),
             #[cfg(any(test, feature = "test-support"))]
             tap: None,
@@ -164,6 +184,8 @@ struct Shared {
     slots: SlotTable<PendingHost>,
     lookup_limiter: IpLimiter,
     register_limiter: IpLimiter,
+    auth_limiter: AuthLimiter,
+    auth_verifier: RelayAuthVerifier,
     request_timeout: Duration,
     #[cfg(any(test, feature = "test-support"))]
     tap: Option<ByteTap>,
@@ -195,15 +217,28 @@ impl RelayHandle {
 }
 
 impl RelayServer {
-    /// Abre el socket UDP en `addr` (usar puerto 0 para uno efimero). Debe llamarse dentro de un
+    /// Abre el socket UDP en `addr` (usar puerto 0 para uno efimero). Exige un verificador de
+    /// contraseña válido (`verifier`); sin él el relay no arranca. Debe llamarse dentro de un
     /// runtime de tokio.
     pub fn bind(
         addr: SocketAddr,
         identity: &RelayIdentity,
+        verifier: RelayAuthVerifier,
         config: RelayConfig,
     ) -> Result<Self, RelayStartError> {
         let server_config = build_server_config(identity)?;
         let endpoint = Endpoint::server(server_config, addr).map_err(RelayStartError::Bind)?;
+        let auth_limiter = AuthLimiter::new(
+            AuthLimitConfig {
+                max_inflight_per_origin: config.max_auth_inflight_per_origin,
+                max_inflight_total: config.max_auth_inflight_total,
+                failures_before_throttle: config.auth_failures_per_minute,
+                failure_window: config.auth_throttle_window,
+                throttle_duration: config.auth_throttle_window,
+                throttle_spacing: config.auth_throttle_spacing,
+            },
+            config.clock.clone(),
+        );
         let shared = Arc::new(Shared {
             slots: SlotTable::new(config.slot_ttl, config.max_slots),
             lookup_limiter: IpLimiter::per_minute(
@@ -214,6 +249,8 @@ impl RelayServer {
                 config.register_attempts_per_minute,
                 config.clock.clone(),
             ),
+            auth_limiter,
+            auth_verifier: verifier,
             request_timeout: config.request_timeout,
             #[cfg(any(test, feature = "test-support"))]
             tap: config.tap,
@@ -264,6 +301,9 @@ fn build_server_config(identity: &RelayIdentity) -> Result<quinn::ServerConfig, 
         .with_single_cert(vec![cert], key)
         .map_err(|e| tls_err(&e))?;
     tls.alpn_protocols = vec![ALPN.to_vec()];
+    // Desactivar 0-RTT explícitamente: cada conexión QUIC realiza su propio intercambio SPAKE2.
+    tls.max_early_data_size = 0;
+    tls.send_half_rtt_data = false;
     let quic = QuicServerConfig::try_from(tls).map_err(|e| tls_err(&e))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
 
@@ -291,6 +331,7 @@ async fn sweep_loop(shared: Arc<Shared>, period: Duration) {
         }
         shared.lookup_limiter.prune();
         shared.register_limiter.prune();
+        shared.auth_limiter.prune();
     }
 }
 
@@ -313,10 +354,86 @@ async fn finish_gracefully(send: &mut SendStream) {
 async fn handle_connection(shared: Arc<Shared>, conn: Connection) {
     let ip = conn.remote_address().ip();
     let to = shared.request_timeout;
-    let Ok(Ok((send, mut recv))) = timeout(to, conn.accept_bi()).await else {
+    let Ok(Ok((mut send, mut recv))) = timeout(to, conn.accept_bi()).await else {
         close(&conn, 1);
         return;
     };
+
+    // Fase de autenticacion mutua (`support-relay/2`), obligatoria antes de leer Register/Lookup.
+    let inflight = match shared.auth_limiter.try_acquire(ip) {
+        Ok(guard) => guard,
+        Err(retry_after_secs) => {
+            tracing::warn!(%ip, retry_after_secs, "autenticacion limitada");
+            let _ = timeout(
+                to,
+                write_message(
+                    &mut send,
+                    &RelayAuthChallengeReply::RateLimited { retry_after_secs },
+                ),
+            )
+            .await;
+            finish_gracefully(&mut send).await;
+            close(&conn, 0);
+            return;
+        }
+    };
+
+    let mut exporter = [0u8; 32];
+    if conn
+        .export_keying_material(
+            &mut exporter,
+            RELAY_TLS_EXPORTER_LABEL,
+            RELAY_TLS_EXPORTER_CONTEXT,
+        )
+        .is_err()
+    {
+        close(&conn, 1);
+        return;
+    }
+
+    let auth_ok = timeout(to, async {
+        let hello = read_message::<RelayAuthHello>(&mut recv).await.ok()?;
+        let (srv_auth, challenge) = RelayServerAuth::respond(
+            exporter,
+            &hello,
+            shared.auth_verifier.kdf(),
+            *shared.auth_verifier.salt(),
+            shared.auth_verifier.dk(),
+        );
+        write_message(&mut send, &challenge).await.ok()?;
+        let confirm = read_message::<RelayAuthConfirm>(&mut recv).await.ok()?;
+        let outcome = srv_auth.verify_client(&confirm);
+        match outcome {
+            RelayServerOutcome::Authenticated { reply } => {
+                write_message(&mut send, &reply).await.ok()?;
+                Some(true)
+            }
+            RelayServerOutcome::Rejected { reply } => {
+                shared.auth_limiter.record_failure(ip);
+                let _ = write_message(&mut send, &reply).await;
+                Some(false)
+            }
+        }
+    })
+    .await;
+
+    drop(inflight);
+
+    match auth_ok {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) => {
+            tracing::warn!(%ip, "autenticacion de terminal rechazada");
+            finish_gracefully(&mut send).await;
+            close(&conn, 0);
+            return;
+        }
+        Ok(None) | Err(_) => {
+            // Intercambio abandonado o malformado: no cuenta como fallo de contrasena.
+            close(&conn, 1);
+            return;
+        }
+    }
+
     let request = match timeout(to, read_message::<ClientRequest>(&mut recv)).await {
         Ok(Ok(request)) => request,
         Ok(Err(StreamError::Framing(_) | StreamError::Wire(_))) => {

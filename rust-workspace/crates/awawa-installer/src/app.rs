@@ -1,28 +1,23 @@
-//! Asistente grafico (eframe/egui): elegir rol, seleccionar relay de la lista activa, ejecutar el
-//! plan en un hilo aparte y mostrar el resultado.
+//! Asistente grafico (eframe/egui): elegir rol, introducir direccion y contrasena del relay,
+//! ejecutar el plan en un hilo aparte y mostrar el resultado.
 //!
-//! Camino feliz (2-3 clics):
-//! - Host: "Recibir soporte" -> relay activo preseleccionado -> "Instalar" -> "Abrir ahora".
-//! - Agente: "Dar soporte" -> relay activo preseleccionado -> "Instalar" -> "Abrir ahora".
+//! Las opciones tecnicas (relay local en este equipo, archivo `.rrs`, clave publica de host y
+//! acceso desatendido) permanecen disponibles bajo "Opciones avanzadas".
 //!
-//! Las opciones tecnicas (relay local, relay personalizado con `.der`, archivo `.rrs` y acceso
-//! desatendido) permanecen disponibles bajo "Opciones avanzadas".
-//!
-//! La contrasena desatendida vive solo en memoria: se mueve a `Secrets` al instalar y los campos se
-//! borran (`zeroize`) al enviarla y al cerrar. El historial de deshacer de sus `TextEdit` se vacia
-//! en cada cuadro y al enviar.
+//! Las contrasenas (del relay y desatendida) viven solo en memoria: se mueven a `Secrets` al
+//! instalar y los campos se borran (`zeroize`) al enviarlas y al cerrar. El historial de deshacer
+//! de sus `TextEdit` se vacia en cada cuadro y al enviar.
 
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
 use awawa_diag::{PlanAction, Stage};
-use awawa_protocol::{RelayEntry, embedded_catalog};
 use awawa_service::admin_pipe::password_len_ok;
 use eframe::egui;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::connection::{self, ConnectionInfo};
+use crate::connection::{self, ConnectionInfo, HostIdentity};
 use crate::paths::Layout;
 use crate::plan::{self, Action, HostOptions, OperatorOptions, UninstallOptions};
 use crate::real::RealSystem;
@@ -30,15 +25,15 @@ use crate::splash::{self, Splash};
 use crate::system::{Outcome, PlanError, Secrets, run_plan};
 use crate::{ipv4, payload};
 
-const TITLE: &str = "Awawa - Instalador";
+pub(crate) const TITLE: &str = "Awawa - Instalador";
 
 /// Aviso de la primera pantalla: el diagnostico remoto envia datos tecnicos (plan 4.8).
-const DIAG_NOTICE: &str = "Awawa envia datos tecnicos de diagnostico al arrancar y al fallar (sin datos personales). Ver README.";
+pub(crate) const DIAG_NOTICE: &str = "Awawa envia datos tecnicos de diagnostico al arrancar y al fallar (sin datos personales). Ver README.";
 
 /// Tipo de la accion para el evento `plan_run` y, solo con `Run`, su etiqueta fija. Sin comodin: una
 /// variante nueva de `Action` no compila hasta decidir su correspondencia. A `awawa_diag` nunca van
 /// argumentos de comandos, rutas ni el contenido de `Secrets`.
-fn plan_action_info(action: &Action) -> (PlanAction, Option<&'static str>) {
+pub(crate) fn plan_action_info(action: &Action) -> (PlanAction, Option<&'static str>) {
     match action {
         Action::Run { label, .. } => (PlanAction::Run, Some(*label)),
         Action::CreateInstallDir(_) => (PlanAction::CreateInstallDir, None),
@@ -46,7 +41,9 @@ fn plan_action_info(action: &Action) -> (PlanAction, Option<&'static str>) {
         Action::ValidateProgramFiles(_) => (PlanAction::ValidateProgramFiles, None),
         Action::CreateRelayDataDir(_) => (PlanAction::CreateRelayDataDir, None),
         Action::CreateDir(_) => (PlanAction::CreateDir, None),
-        Action::WriteFile { .. } => (PlanAction::WriteFile, None),
+        Action::WriteFile { .. }
+        | Action::WriteRelaySecret { .. }
+        | Action::WriteRelayAuthVerifier { .. } => (PlanAction::WriteFile, None),
         Action::RemoveFile(_) => (PlanAction::RemoveFile, None),
         Action::RemoveDir(_) => (PlanAction::RemoveDir, None),
         Action::RemoveDirIfEmpty(_) => (PlanAction::RemoveDirIfEmpty, None),
@@ -62,7 +59,7 @@ fn plan_action_info(action: &Action) -> (PlanAction, Option<&'static str>) {
 }
 
 /// Accion, posicion (base 0) y etiqueta del evento `plan_run` de un fallo de `run_plan`.
-fn plan_failure_event(
+pub(crate) fn plan_failure_event(
     plan: &[Action],
     error: &PlanError,
 ) -> Option<(PlanAction, u32, Option<&'static str>)> {
@@ -70,20 +67,104 @@ fn plan_failure_event(
     Some((action, u32::try_from(error.step).unwrap_or(u32::MAX), label))
 }
 
-pub fn run() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_icon(splash::window_icon())
-            .with_inner_size([640.0, 560.0])
-            .with_min_inner_size([520.0, 440.0]),
-        ..Default::default()
+/// Fallo de la interfaz grafica del instalador.
+#[derive(Debug)]
+pub enum GuiFailure {
+    /// Ni wgpu ni OpenGL llegaron a crear la aplicacion (no hay adaptador grafico utilizable).
+    Init { wgpu: String, glow: String },
+    /// Fallo con la aplicacion ya creada en alguno de los intentos: no se reintenta.
+    Runtime(eframe::Error),
+}
+
+impl std::fmt::Display for GuiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Init { wgpu, glow } => f.write_str(&init_cause_text(wgpu, glow)),
+            Self::Runtime(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Texto de causa de un fallo de inicializacion: la causa mas reciente (OpenGL) primero, porque
+/// `awawa_diag` trunca el campo de error.
+fn init_cause_text(wgpu: &str, glow: &str) -> String {
+    format!("OpenGL: {glow}; wgpu: {wgpu}")
+}
+
+/// Resultado de un intento de `eframe::run_native`, reducido a lo que decide el reintento.
+#[derive(Debug)]
+enum Attempt {
+    Done,
+    /// Fallo antes de crear la aplicacion (texto de la causa).
+    Init(String),
+    /// Fallo con la aplicacion ya creada.
+    Runtime(eframe::Error),
+}
+
+/// Clasifica el resultado de `run_native`: cualquier error con la aplicacion ya creada es de
+/// ejecucion; antes de crearla es de inicializacion y habilita el reintento.
+fn classify(result: eframe::Result, created: bool) -> Attempt {
+    match result {
+        Ok(()) => Attempt::Done,
+        Err(e) if created => Attempt::Runtime(e),
+        Err(e) => Attempt::Init(e.to_string()),
+    }
+}
+
+/// Cadena de intentos: wgpu primero; OpenGL solo si wgpu fallo sin crear la aplicacion.
+fn run_chain(mut attempt: impl FnMut(eframe::Renderer) -> Attempt) -> Result<(), GuiFailure> {
+    let wgpu = match attempt(eframe::Renderer::Wgpu) {
+        Attempt::Done => return Ok(()),
+        Attempt::Runtime(e) => return Err(GuiFailure::Runtime(e)),
+        Attempt::Init(cause) => cause,
     };
-    eframe::run_native(
-        TITLE,
-        options,
-        Box::new(|_cc| Ok(Box::new(InstallerApp::new()))),
-    )
+    match attempt(eframe::Renderer::Glow) {
+        Attempt::Done => Ok(()),
+        Attempt::Runtime(e) => Err(GuiFailure::Runtime(e)),
+        Attempt::Init(glow) => Err(GuiFailure::Init { wgpu, glow }),
+    }
+}
+
+/// Solo depuracion: `AWAWA_INSTALLER_UI=fail-glow` trata el intento OpenGL como fallido de
+/// inicializacion sin saltarse el intento real de wgpu. No existe en release.
+#[cfg(debug_assertions)]
+fn forced_glow_failure(renderer: eframe::Renderer) -> Option<Attempt> {
+    (renderer == eframe::Renderer::Glow
+        && std::env::var("AWAWA_INSTALLER_UI").is_ok_and(|v| v == "fail-glow"))
+    .then(|| Attempt::Init("forzado por AWAWA_INSTALLER_UI=fail-glow (solo debug)".to_string()))
+}
+
+#[cfg(not(debug_assertions))]
+fn forced_glow_failure(_renderer: eframe::Renderer) -> Option<Attempt> {
+    None
+}
+
+pub fn run() -> Result<(), GuiFailure> {
+    run_chain(|renderer| {
+        if let Some(forced) = forced_glow_failure(renderer) {
+            return forced;
+        }
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(TITLE)
+                .with_icon(splash::window_icon())
+                .with_inner_size([640.0, 560.0])
+                .with_min_inner_size([520.0, 440.0]),
+            renderer,
+            ..Default::default()
+        };
+        // Se marca al entrar en el creador: desde ahi el fallo ya no es de inicializacion.
+        let created = std::cell::Cell::new(false);
+        let result = eframe::run_native(
+            TITLE,
+            options,
+            Box::new(|_cc| {
+                created.set(true);
+                Ok(Box::new(InstallerApp::new()))
+            }),
+        );
+        classify(result, created.get())
+    })
 }
 
 fn diag_notice(ui: &mut egui::Ui) -> egui::Response {
@@ -98,9 +179,22 @@ fn confirm_id() -> egui::Id {
     egui::Id::unique("installer_password_confirm")
 }
 
-/// Vacia el historial de deshacer de los dos campos de contrasena (como el formulario del operador).
+fn relay_password_id() -> egui::Id {
+    egui::Id::unique("installer_relay_password")
+}
+
+fn relay_confirm_id() -> egui::Id {
+    egui::Id::unique("installer_relay_password_confirm")
+}
+
+/// Vacia el historial de deshacer de todos los campos de contrasena.
 fn clear_password_undo(ctx: &egui::Context) {
-    for id in [password_id(), confirm_id()] {
+    for id in [
+        password_id(),
+        confirm_id(),
+        relay_password_id(),
+        relay_confirm_id(),
+    ] {
         if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
             state.clear_undoer();
             state.store(ctx, id);
@@ -120,16 +214,8 @@ enum Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostRelaySource {
-    Catalog,
+    External,
     Local,
-    CustomExternal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OperatorRelaySource {
-    Catalog,
-    File,
-    Manual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,8 +234,9 @@ struct InstallerApp {
     layout: Result<Layout, String>,
     screen: Screen,
     splash: Splash,
-    // Catalogo de relays activos
-    selected_relay_id: String,
+    // Relay compartido (Host y Operador)
+    relay_password: String,
+    relay_confirm: String,
     // Host
     host_source: HostRelaySource,
     unattended: bool,
@@ -158,24 +245,21 @@ struct InstallerApp {
     ips: Vec<String>,
     relay_host: String,
     ext_relay: String,
-    ext_pin_path: String,
-    ext_info: Option<ConnectionInfo>,
     out_path: String,
     password: String,
     confirm: String,
     // Operador
-    operator_source: OperatorRelaySource,
+    op_relay: String,
     conn_path: String,
-    manual_relay: String,
-    manual_pin: String,
     manual_key: String,
-    imported: Option<ConnectionInfo>,
+    imported_host: Option<HostIdentity>,
     // Mantenimiento
     keep_data: bool,
     // Comun
     error: Option<String>,
     job: &'static str,
     finished_role: Option<FinishedRole>,
+    finished_relay: Option<String>,
     log: Vec<String>,
     rx: Option<Receiver<WorkerMsg>>,
     result: Option<Result<Outcome, String>>,
@@ -186,6 +270,8 @@ struct InstallerApp {
 
 impl Drop for InstallerApp {
     fn drop(&mut self) {
+        self.relay_password.zeroize();
+        self.relay_confirm.zeroize();
         self.password.zeroize();
         self.confirm.zeroize();
     }
@@ -199,40 +285,45 @@ impl InstallerApp {
             .as_ref()
             .map(|l| l.default_connection_file().display().to_string())
             .unwrap_or_default();
-        let default_relay_id = embedded_catalog().default_relay().id.clone();
         Self {
             layout,
             screen: Screen::Role,
             splash: Splash::default(),
-            selected_relay_id: default_relay_id,
-            host_source: HostRelaySource::Catalog,
+            relay_password: String::new(),
+            relay_confirm: String::new(),
+            host_source: HostRelaySource::External,
             unattended: false,
             autostart: false,
             export_rrs: false,
             relay_host: ips.first().cloned().unwrap_or_default(),
             ips,
             ext_relay: String::new(),
-            ext_pin_path: String::new(),
-            ext_info: None,
             out_path,
             password: String::new(),
             confirm: String::new(),
-            operator_source: OperatorRelaySource::Catalog,
+            op_relay: String::new(),
             conn_path: String::new(),
-            manual_relay: String::new(),
-            manual_pin: String::new(),
             manual_key: String::new(),
-            imported: None,
+            imported_host: None,
             keep_data: true,
             error: None,
             job: "",
             finished_role: None,
+            finished_relay: None,
             log: Vec::new(),
             rx: None,
             result: None,
             log_path: PathBuf::new(),
             frames: 0,
         }
+    }
+
+    fn wipe_passwords(&mut self, ctx: &egui::Context) {
+        self.relay_password.zeroize();
+        self.relay_confirm.zeroize();
+        self.password.zeroize();
+        self.confirm.zeroize();
+        clear_password_undo(ctx);
     }
 
     /// `UiReady` y la recaptura de modulos, una sola vez: cuando ya se pinto el primer cuadro (la
@@ -247,36 +338,6 @@ impl InstallerApp {
             _ => {}
         }
         self.frames = self.frames.saturating_add(1);
-    }
-
-    fn selected_catalog_relay(&self) -> &'static RelayEntry {
-        let cat = embedded_catalog();
-        cat.find(&self.selected_relay_id)
-            .filter(|r| r.active)
-            .unwrap_or_else(|| cat.default_relay())
-    }
-
-    fn render_catalog_selector(&mut self, ui: &mut egui::Ui, combo_id: &str) {
-        let active = embedded_catalog().active_relays();
-        let current = self.selected_catalog_relay();
-        ui.horizontal(|ui| {
-            ui.label("Servidor relay:");
-            if active.len() <= 1 {
-                ui.strong(current.display_label());
-            } else {
-                egui::ComboBox::from_id_salt(combo_id)
-                    .selected_text(current.display_label())
-                    .show_ui(ui, |ui| {
-                        for entry in &active {
-                            ui.selectable_value(
-                                &mut self.selected_relay_id,
-                                entry.id.clone(),
-                                entry.display_label(),
-                            );
-                        }
-                    });
-            }
-        });
     }
 
     fn start(
@@ -364,31 +425,16 @@ impl InstallerApp {
 
     fn install_host(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let layout = self.layout.clone()?;
-        let (public_relay, external_relay_pin) = match self.host_source {
-            HostRelaySource::Catalog => {
-                let entry = self.selected_catalog_relay();
-                (entry.addr.clone(), Some(entry.primary_pin().to_vec()))
-            }
-            HostRelaySource::CustomExternal => {
-                let info = self
-                    .ext_info
-                    .clone()
-                    .ok_or("primero cargue y valide el pin del relay publico")?;
-                (info.relay_addr, Some(info.relay_pin))
-            }
-            HostRelaySource::Local => (plan::public_relay_addr(&self.relay_host)?, None),
+        let (local_relay, public_relay) = match self.host_source {
+            HostRelaySource::External => (false, plan::public_relay_addr(&self.ext_relay)?),
+            HostRelaySource::Local => (true, plan::public_relay_addr(&self.relay_host)?),
         };
-        let needs_rrs =
-            self.host_source != HostRelaySource::Catalog || self.unattended || self.export_rrs;
-        let connection_file = if needs_rrs {
-            let mut path = PathBuf::from(self.out_path.trim());
-            if path.is_dir() {
-                path.push(connection::DEFAULT_FILE_NAME);
-            }
-            Some(path)
-        } else {
-            None
-        };
+        if !password_len_ok(&self.relay_password) {
+            return Err("la contrasena del relay debe tener entre 12 y 128 caracteres".into());
+        }
+        if self.relay_password != self.relay_confirm {
+            return Err("las contrasenas del relay no coinciden".into());
+        }
         if self.unattended {
             if !password_len_ok(&self.password) {
                 return Err("la contrasena debe tener entre 12 y 128 caracteres".into());
@@ -397,11 +443,20 @@ impl InstallerApp {
                 return Err("las contrasenas no coinciden".into());
             }
         }
+        let connection_file = if self.export_rrs {
+            let mut path = PathBuf::from(self.out_path.trim());
+            if path.is_dir() {
+                path.push(connection::DEFAULT_FILE_NAME);
+            }
+            Some(path)
+        } else {
+            None
+        };
         let opts = HostOptions {
             unattended: self.unattended,
             autostart: self.autostart,
-            public_relay,
-            external_relay_pin,
+            public_relay: public_relay.clone(),
+            local_relay,
             connection_file,
         };
         let plan = plan::host_plan(&layout, &opts)?;
@@ -409,66 +464,54 @@ impl InstallerApp {
             password: self
                 .unattended
                 .then(|| Zeroizing::new(std::mem::take(&mut self.password))),
+            relay_password: Some(Zeroizing::new(std::mem::take(&mut self.relay_password))),
         };
-        self.password.zeroize();
-        self.confirm.zeroize();
-        clear_password_undo(ctx);
+        self.wipe_passwords(ctx);
+        self.finished_relay = Some(public_relay);
         self.start(ctx, "Recibir soporte", FinishedRole::Host, plan, secrets);
         Ok(())
     }
 
-    fn import(&mut self) -> Result<(), String> {
-        let info = match self.operator_source {
-            OperatorRelaySource::File => {
-                connection::load_file(&PathBuf::from(self.conn_path.trim()))?
-            }
-            OperatorRelaySource::Manual => {
-                let key = self.manual_key.trim();
-                connection::from_files(
-                    &self.manual_relay,
-                    &PathBuf::from(self.manual_pin.trim()),
-                    (!key.is_empty()).then(|| PathBuf::from(key)).as_deref(),
-                )?
-            }
-            OperatorRelaySource::Catalog => return Ok(()),
-        };
-        self.imported = Some(info);
-        Ok(())
-    }
-
-    /// Lee y valida la direccion y el `relay-cert.der` del relay publico (para mostrar su huella).
-    fn load_external_relay(&mut self) -> Result<(), String> {
-        let addr = plan::public_relay_addr(&self.ext_relay)?;
-        let pin = PathBuf::from(self.ext_pin_path.trim());
-        self.ext_info = Some(connection::from_files(&addr, &pin, None)?);
+    fn load_rrs(&mut self) -> Result<(), String> {
+        let info = connection::load_file(&PathBuf::from(self.conn_path.trim()))?;
+        self.op_relay = info.relay_addr;
+        self.imported_host = info.host;
         Ok(())
     }
 
     fn install_operator(&mut self, ctx: &egui::Context) -> Result<(), String> {
         let layout = self.layout.clone()?;
-        let connection = match self.operator_source {
-            OperatorRelaySource::Catalog => {
-                let entry = self.selected_catalog_relay();
-                let info = ConnectionInfo {
-                    relay_addr: entry.addr.clone(),
-                    relay_pin: entry.primary_pin().to_vec(),
-                    host: None,
-                };
-                info.validate()?;
-                info
-            }
-            OperatorRelaySource::File | OperatorRelaySource::Manual => self
-                .imported
-                .clone()
-                .ok_or("primero cargue el archivo de conexion o los datos manuales")?,
+        let relay_addr = plan::public_relay_addr(&self.op_relay)?;
+        if !password_len_ok(&self.relay_password) {
+            return Err("la contrasena del relay debe tener entre 12 y 128 caracteres".into());
+        }
+        if self.relay_password != self.relay_confirm {
+            return Err("las contrasenas del relay no coinciden".into());
+        }
+        let manual_key = self.manual_key.trim();
+        let connection = if !manual_key.is_empty() {
+            connection::from_files(&relay_addr, Some(&PathBuf::from(manual_key)))?
+        } else {
+            let info = ConnectionInfo {
+                relay_addr: relay_addr.clone(),
+                host: self.imported_host.clone(),
+            };
+            info.validate()?;
+            info
         };
         let plan = plan::operator_plan(&layout, &OperatorOptions { connection })?;
+        let secrets = Secrets {
+            password: None,
+            relay_password: Some(Zeroizing::new(std::mem::take(&mut self.relay_password))),
+        };
+        self.wipe_passwords(ctx);
+        self.finished_relay = Some(relay_addr);
         self.start(
             ctx,
             "Agente de soporte",
             FinishedRole::Operator,
             plan,
-            Secrets::default(),
+            secrets,
         );
         Ok(())
     }
@@ -567,89 +610,71 @@ impl InstallerApp {
         );
         ui.add_space(8.0);
 
-        if self.host_source == HostRelaySource::Catalog {
-            self.render_catalog_selector(ui, "host_catalog_relay");
-            ui.add_space(4.0);
+        match self.host_source {
+            HostRelaySource::External => {
+                ui.label("Direccion del relay (IP o nombre[:puerto]):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.ext_relay).desired_width(f32::INFINITY),
+                );
+            }
+            HostRelaySource::Local => {
+                ui.label("Direccion de este equipo para el otro equipo (IPv4 o nombre):");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("ips")
+                        .selected_text("IPv4 detectadas")
+                        .show_ui(ui, |ui| {
+                            for ip in &self.ips {
+                                ui.selectable_value(&mut self.relay_host, ip.clone(), ip);
+                            }
+                        });
+                    ui.add(egui::TextEdit::singleline(&mut self.relay_host).desired_width(200.0));
+                    ui.label(":4433");
+                });
+            }
         }
+        ui.add_space(4.0);
+        egui::Grid::new("host_relay_pw")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Contrasena del relay (12-128):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.relay_password)
+                        .id(relay_password_id())
+                        .password(true)
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+                ui.label("Confirmar contrasena del relay:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.relay_confirm)
+                        .id(relay_confirm_id())
+                        .password(true)
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+            });
+        clear_password_undo(ui.ctx());
 
+        ui.add_space(4.0);
         ui.checkbox(&mut self.autostart, "Abrir Awawa al iniciar sesion");
         ui.add_space(6.0);
 
         egui::CollapsingHeader::new("Opciones avanzadas")
-            .default_open(self.host_source != HostRelaySource::Catalog || self.unattended)
+            .default_open(self.host_source != HostRelaySource::External || self.unattended)
             .show(ui, |ui| {
                 ui.label("Modo de conexion:");
                 ui.radio_value(
                     &mut self.host_source,
-                    HostRelaySource::Catalog,
-                    "Servidor de la lista activa (recomendado)",
+                    HostRelaySource::External,
+                    "Relay externo (direccion y contrasena compartida)",
                 );
                 ui.radio_value(
                     &mut self.host_source,
                     HostRelaySource::Local,
                     "Relay en este equipo (solo red local)",
                 );
-                ui.radio_value(
-                    &mut self.host_source,
-                    HostRelaySource::CustomExternal,
-                    "Relay personalizado (IP y archivo relay-cert.der propios)",
-                );
                 ui.add_space(4.0);
 
-                match self.host_source {
-                    HostRelaySource::Catalog => {
-                        ui.checkbox(&mut self.export_rrs, "Exportar archivo de conexion (.rrs)");
-                    }
-                    HostRelaySource::Local => {
-                        ui.label("Direccion de este equipo para el otro equipo (IPv4 o nombre):");
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_id_salt("ips")
-                                .selected_text("IPv4 detectadas")
-                                .show_ui(ui, |ui| {
-                                    for ip in &self.ips {
-                                        ui.selectable_value(&mut self.relay_host, ip.clone(), ip);
-                                    }
-                                });
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.relay_host)
-                                    .desired_width(200.0),
-                            );
-                            ui.label(":4433");
-                        });
-                    }
-                    HostRelaySource::CustomExternal => {
-                        ui.label("Direccion del relay (IP o nombre[:puerto]):");
-                        let addr_changed = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.ext_relay)
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .changed();
-                        ui.label("Pin (ruta de relay-cert.der):");
-                        let pin_changed = ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.ext_pin_path)
-                                    .desired_width(f32::INFINITY),
-                            )
-                            .changed();
-                        if addr_changed || pin_changed {
-                            self.ext_info = None;
-                        }
-                        if ui.button("Cargar y validar").clicked() {
-                            self.ext_info = None;
-                            self.error = self.load_external_relay().err();
-                        }
-                        if let Some(info) = &self.ext_info {
-                            ui.label(format!("Relay: {}", info.relay_addr));
-                            ui.label(format!(
-                                "Huella del pin: {}",
-                                connection::pin_fingerprint(&info.relay_pin)
-                            ));
-                        }
-                    }
-                }
-
-                ui.add_space(4.0);
                 ui.checkbox(
                     &mut self.unattended,
                     "Acceso desatendido (servicio de Windows con contrasena persistente)",
@@ -676,11 +701,9 @@ impl InstallerApp {
                     clear_password_undo(ui.ctx());
                 }
 
-                let show_rrs = self.host_source != HostRelaySource::Catalog
-                    || self.unattended
-                    || self.export_rrs;
-                if show_rrs {
-                    ui.add_space(4.0);
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.export_rrs, "Exportar archivo de conexion (.rrs)");
+                if self.export_rrs {
                     ui.label("Archivo de conexion (.rrs) a generar:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.out_path).desired_width(f32::INFINITY),
@@ -693,10 +716,10 @@ impl InstallerApp {
         ui.horizontal(|ui| {
             if ui.button("Atras").clicked() {
                 self.error = None;
+                self.wipe_passwords(ui.ctx());
                 self.screen = Screen::Role;
             }
-            let ready = self.can_install()
-                && (self.host_source != HostRelaySource::CustomExternal || self.ext_info.is_some());
+            let ready = self.can_install();
             if ui
                 .add_enabled(ready, egui::Button::new("Instalar"))
                 .clicked()
@@ -711,85 +734,61 @@ impl InstallerApp {
 
     fn operator_screen(&mut self, ui: &mut egui::Ui) {
         ui.heading("Dar soporte (Agente de soporte)");
-        ui.label("Instala la consola para conectarte a equipos asistidos usando su ID y contrasena temporal.");
+        ui.label(
+            "Instala la consola para conectarte a equipos asistidos usando su ID y contrasena.",
+        );
         ui.add_space(8.0);
 
-        if self.operator_source == OperatorRelaySource::Catalog {
-            self.render_catalog_selector(ui, "operator_catalog_relay");
-            ui.add_space(6.0);
-        }
+        ui.label("Direccion del relay (IP o nombre[:puerto]):");
+        ui.add(egui::TextEdit::singleline(&mut self.op_relay).desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        egui::Grid::new("op_relay_pw")
+            .num_columns(2)
+            .show(ui, |ui| {
+                ui.label("Contrasena del relay (12-128):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.relay_password)
+                        .id(relay_password_id())
+                        .password(true)
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+                ui.label("Confirmar contrasena del relay:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.relay_confirm)
+                        .id(relay_confirm_id())
+                        .password(true)
+                        .desired_width(260.0),
+                );
+                ui.end_row();
+            });
+        clear_password_undo(ui.ctx());
+        ui.add_space(6.0);
 
         egui::CollapsingHeader::new("Opciones avanzadas")
-            .default_open(self.operator_source != OperatorRelaySource::Catalog)
+            .default_open(self.imported_host.is_some() || !self.manual_key.is_empty())
             .show(ui, |ui| {
-                ui.label("Origen de la configuracion:");
-                ui.radio_value(
-                    &mut self.operator_source,
-                    OperatorRelaySource::Catalog,
-                    "Servidor de la lista activa (recomendado)",
-                );
-                ui.radio_value(
-                    &mut self.operator_source,
-                    OperatorRelaySource::File,
-                    "Importar archivo de conexion del Host (.rrs)",
-                );
-                ui.radio_value(
-                    &mut self.operator_source,
-                    OperatorRelaySource::Manual,
-                    "Introducir los datos a mano",
-                );
+                ui.label("Importar archivo de conexion (.rrs) opcional:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.conn_path).desired_width(360.0));
+                    if ui.button("Cargar .rrs").clicked() {
+                        self.error = self.load_rrs().err();
+                    }
+                });
+                if let Some(host) = &self.imported_host {
+                    ui.label(format!(
+                        "Clave importada del .rrs: ID {} | huella {}",
+                        host.id
+                            .map(connection::format_host_id)
+                            .unwrap_or_else(|| "(sin ID)".into()),
+                        connection::host_key_fingerprint(&host.key)
+                    ));
+                }
                 ui.add_space(4.0);
-
-                match self.operator_source {
-                    OperatorRelaySource::Catalog => {}
-                    OperatorRelaySource::File => {
-                        ui.label("Ruta del archivo .rrs:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.conn_path)
-                                .desired_width(f32::INFINITY),
-                        );
-                    }
-                    OperatorRelaySource::Manual => {
-                        egui::Grid::new("manual").num_columns(2).show(ui, |ui| {
-                            ui.label("Relay (ip:4433):");
-                            ui.text_edit_singleline(&mut self.manual_relay);
-                            ui.end_row();
-                            ui.label("Pin (relay-cert.der):");
-                            ui.text_edit_singleline(&mut self.manual_pin);
-                            ui.end_row();
-                            ui.label("Clave del host (opcional, 32 bytes):");
-                            ui.text_edit_singleline(&mut self.manual_key);
-                            ui.end_row();
-                        });
-                    }
-                }
-
-                if self.operator_source != OperatorRelaySource::Catalog {
-                    if ui.button("Cargar y validar").clicked() {
-                        self.imported = None;
-                        self.error = self.import().err();
-                    }
-                    if let Some(info) = &self.imported {
-                        ui.separator();
-                        ui.label(format!("Relay: {}", info.relay_addr));
-                        ui.label(format!(
-                            "Huella del pin: {}",
-                            connection::pin_fingerprint(&info.relay_pin)
-                        ));
-                        match &info.host {
-                            Some(host) => ui.label(format!(
-                                "Equipo desatendido: ID {} | huella de la clave {}",
-                                host.id
-                                    .map(|id| id.to_string())
-                                    .unwrap_or_else(|| "(sin ID)".into()),
-                                connection::host_key_fingerprint(&host.key)
-                            )),
-                            None => {
-                                ui.label("Sin clave de equipo desatendido (solo bajo demanda).")
-                            }
-                        };
-                    }
-                }
+                ui.label("Clave publica del host opcional (solo desatendido v1, 32 bytes):");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.manual_key).desired_width(f32::INFINITY),
+                );
             });
 
         ui.add_space(10.0);
@@ -797,11 +796,10 @@ impl InstallerApp {
         ui.horizontal(|ui| {
             if ui.button("Atras").clicked() {
                 self.error = None;
+                self.wipe_passwords(ui.ctx());
                 self.screen = Screen::Role;
             }
-            let ready = self.can_install()
-                && (self.operator_source == OperatorRelaySource::Catalog
-                    || self.imported.is_some());
+            let ready = self.can_install();
             if ui
                 .add_enabled(ready, egui::Button::new("Instalar"))
                 .clicked()
@@ -863,25 +861,34 @@ impl InstallerApp {
                     ui.label("Archivo de conexion para el otro equipo:");
                     ui.monospace(path.display().to_string());
                     ui.label(format!("Relay: {}", info.relay_addr));
-                    ui.label(format!(
-                        "Huella del pin: {}",
-                        connection::pin_fingerprint(&info.relay_pin)
-                    ));
                     if let Some(host) = &info.host {
                         ui.label(format!(
                             "ID del equipo: {} | huella de la clave: {}",
-                            host.id.map(|id| id.to_string()).unwrap_or_default(),
+                            host.id.map(connection::format_host_id).unwrap_or_default(),
                             connection::host_key_fingerprint(&host.key)
                         ));
                     }
-                    ui.label("Copie el archivo al otro equipo y ejecute alli este instalador con el rol Agente de soporte.");
+                    ui.label("Comparta la direccion y contrasena del relay por un canal seguro; el archivo .rrs es opcional.");
                 } else {
                     match self.finished_role {
                         Some(FinishedRole::Host) => {
-                            ui.label("Abra \"Awawa - Este equipo\" y comparta el ID y la contrasena temporal con el agente de soporte.");
+                            if let Some(relay) = &self.finished_relay {
+                                ui.label(format!("Relay: {relay}"));
+                            }
+                            if let Some(host) = &outcome.host {
+                                if let Some(id) = host.id {
+                                    ui.label(format!(
+                                        "ID permanente del equipo: {}",
+                                        connection::format_host_id(id)
+                                    ));
+                                }
+                                ui.label("Comparta de forma segura con el tecnico: direccion del relay, contrasena del relay, ID del equipo y contrasena desatendida.");
+                            } else {
+                                ui.label("Abra \"Awawa - Este equipo\" y comparta el ID y la contrasena temporal con el agente de soporte.");
+                            }
                         }
                         Some(FinishedRole::Operator) => {
-                            ui.label("Abra \"Agente de soporte\" e ingrese el ID y la contrasena temporal que le compartio el usuario.");
+                            ui.label("Abra \"Agente de soporte\" e ingrese el ID del equipo y su contrasena (temporal o desatendida).");
                         }
                         _ => {}
                     }
@@ -915,8 +922,9 @@ impl InstallerApp {
                 }
             }
             if ui.button("Volver al inicio").clicked() {
-                self.imported = None;
+                self.imported_host = None;
                 self.error = None;
+                self.wipe_passwords(ui.ctx());
                 self.screen = Screen::Role;
             }
             if ui.button("Cerrar").clicked() {
@@ -990,13 +998,17 @@ mod tests {
             unattended: false,
             autostart: false,
             public_relay: "192.168.1.20:4433".into(),
-            external_relay_pin: None,
+            local_relay: true,
             connection_file: Some(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into()),
         };
         let plan = plan::host_plan(&layout, &opts).unwrap();
         let mut sys = FakeSystem::new();
         sys.fail_validation = true;
-        let err = run_plan(&plan, &mut sys, &Secrets::default(), &mut |_| {}).unwrap_err();
+        let secrets = Secrets {
+            password: None,
+            relay_password: Some(Zeroizing::new("relay-password-segura-2026".into())),
+        };
+        let err = run_plan(&plan, &mut sys, &secrets, &mut |_| {}).unwrap_err();
         let (action, step, label) = plan_failure_event(&plan, &err).unwrap();
         assert_eq!(action, PlanAction::ValidateProgramFiles);
         assert_eq!(step as usize, err.step);
@@ -1021,13 +1033,26 @@ mod tests {
             plan_action_info(&run),
             (PlanAction::Run, Some("Crear regla de firewall"))
         );
-        // `WriteFile` tiene etiqueta en el plan, pero no viaja en el evento.
+        // `WriteFile`, `WriteRelaySecret` y `WriteRelayAuthVerifier` van como `PlanAction::WriteFile`.
         let write = Action::WriteFile {
             path: PathBuf::from(r"C:\x"),
             bytes: Vec::new(),
-            label: "Escribir pin",
+            label: "Escribir archivo",
         };
         assert_eq!(plan_action_info(&write), (PlanAction::WriteFile, None));
+        assert_eq!(
+            plan_action_info(&Action::WriteRelaySecret {
+                path: PathBuf::from(r"C:\x"),
+                label: "secreto del relay",
+            }),
+            (PlanAction::WriteFile, None)
+        );
+        assert_eq!(
+            plan_action_info(&Action::WriteRelayAuthVerifier {
+                path: PathBuf::from(r"C:\x"),
+            }),
+            (PlanAction::WriteFile, None)
+        );
         assert_eq!(
             plan_action_info(&Action::ConfigurePassword),
             (PlanAction::ConfigurePassword, None)
@@ -1072,5 +1097,104 @@ mod tests {
             height < line * 1.5,
             "el aviso ocupa mas de una linea: {height}"
         );
+    }
+
+    fn error_de_creacion(texto: &str) -> eframe::Error {
+        eframe::Error::AppCreation(texto.into())
+    }
+
+    #[test]
+    fn el_fallo_antes_de_crear_la_app_es_de_inicializacion() {
+        let intento = classify(Err(error_de_creacion("sin adaptador")), false);
+        assert!(matches!(intento, Attempt::Init(texto) if texto.contains("sin adaptador")));
+    }
+
+    #[test]
+    fn el_fallo_con_la_app_creada_es_de_ejecucion() {
+        let intento = classify(Err(error_de_creacion("se cayo")), true);
+        assert!(matches!(intento, Attempt::Runtime(_)));
+    }
+
+    #[test]
+    fn un_resultado_ok_termina_el_intento() {
+        assert!(matches!(classify(Ok(()), true), Attempt::Done));
+        assert!(matches!(classify(Ok(()), false), Attempt::Done));
+    }
+
+    #[test]
+    fn con_wgpu_correcto_no_se_intenta_glow() {
+        let mut usados = Vec::new();
+        let resultado = run_chain(|renderer| {
+            usados.push(renderer);
+            Attempt::Done
+        });
+        assert!(resultado.is_ok());
+        assert_eq!(usados, [eframe::Renderer::Wgpu]);
+    }
+
+    #[test]
+    fn si_wgpu_falla_al_iniciar_se_intenta_glow() {
+        let mut usados = Vec::new();
+        let resultado = run_chain(|renderer| {
+            usados.push(renderer);
+            match renderer {
+                eframe::Renderer::Wgpu => Attempt::Init("sin adaptador".into()),
+                eframe::Renderer::Glow => Attempt::Done,
+            }
+        });
+        assert!(resultado.is_ok());
+        assert_eq!(usados, [eframe::Renderer::Wgpu, eframe::Renderer::Glow]);
+    }
+
+    #[test]
+    fn si_wgpu_falla_con_la_app_creada_no_se_intenta_glow() {
+        let mut usados = Vec::new();
+        let resultado = run_chain(|renderer| {
+            usados.push(renderer);
+            Attempt::Runtime(error_de_creacion("se cayo"))
+        });
+        assert!(matches!(resultado, Err(GuiFailure::Runtime(_))));
+        assert_eq!(usados, [eframe::Renderer::Wgpu]);
+    }
+
+    #[test]
+    fn si_glow_falla_con_la_app_creada_es_de_ejecucion() {
+        let resultado = run_chain(|renderer| match renderer {
+            eframe::Renderer::Wgpu => Attempt::Init("sin adaptador".into()),
+            eframe::Renderer::Glow => Attempt::Runtime(error_de_creacion("se cayo")),
+        });
+        assert!(matches!(resultado, Err(GuiFailure::Runtime(_))));
+    }
+
+    #[test]
+    fn si_ambos_fallan_al_iniciar_se_reportan_las_dos_causas() {
+        let resultado = run_chain(|renderer| match renderer {
+            eframe::Renderer::Wgpu => Attempt::Init("sin adaptador wgpu".into()),
+            eframe::Renderer::Glow => Attempt::Init("sin OpenGL".into()),
+        });
+        match resultado {
+            Err(GuiFailure::Init { wgpu, glow }) => {
+                assert_eq!(wgpu, "sin adaptador wgpu");
+                assert_eq!(glow, "sin OpenGL");
+            }
+            otro => panic!("resultado inesperado: {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn el_texto_de_causa_combinado_pone_la_mas_reciente_primero() {
+        let texto = GuiFailure::Init {
+            wgpu: "sin adaptador wgpu".into(),
+            glow: "sin OpenGL".into(),
+        }
+        .to_string();
+        assert_eq!(texto, "OpenGL: sin OpenGL; wgpu: sin adaptador wgpu");
+    }
+
+    #[test]
+    fn el_texto_de_un_fallo_de_ejecucion_es_el_del_error() {
+        let error = error_de_creacion("se cayo");
+        let esperado = error.to_string();
+        assert_eq!(GuiFailure::Runtime(error).to_string(), esperado);
     }
 }

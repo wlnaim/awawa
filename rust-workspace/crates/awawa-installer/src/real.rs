@@ -115,6 +115,16 @@ impl System for RealSystem {
         result
     }
 
+    fn write_relay_secret(&mut self, path: &Path, password: &str) -> Result<(), String> {
+        awawa_relay::write_secret_file(path, password).map_err(|e| e.to_string())
+    }
+
+    fn write_relay_auth_verifier(&mut self, path: &Path, password: &str) -> Result<(), String> {
+        let verifier =
+            awawa_relay::RelayAuthVerifier::from_password(password).map_err(|e| e.to_string())?;
+        awawa_relay::write_auth_file_atomic(path, &verifier, true)
+    }
+
     fn read_file(&mut self, path: &Path) -> Result<Vec<u8>, String> {
         std::fs::read(path).map_err(|e| io(path, e))
     }

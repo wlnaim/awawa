@@ -3,14 +3,15 @@ name = "awawa-relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Relay ciego QUIC (UDP 4433): registro de sesiones con TTL, emparejamiento opaco, limite por IP y conector de cliente con clave fijada"
+description = "Relay ciego QUIC (UDP 4433): registro de sesiones con TTL, emparejamiento opaco, limite por IP y autenticacion mutua por contrasena"
 
 [features]
-# Ganchos solo para pruebas (`RelayConfig::tap`, `RelayClock::Manual`). No se activa en produccion.
-test-support = []
+# Ganchos solo para pruebas (`RelayConfig::tap`, `RelayClock::Manual`, perfil KDF reducido). No se activa en produccion.
+test-support = ["awawa-protocol/test-support"]
 
 [dependencies]
 awawa-protocol = { path = "../awawa-protocol" }
+argon2 = { workspace = true, default-features = false, features = ["zeroize"] }
 tokio = { workspace = true, features = ["macros", "signal"] }
 quinn = { workspace = true }
 rustls = { workspace = true }

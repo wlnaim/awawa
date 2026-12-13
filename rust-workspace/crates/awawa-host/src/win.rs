@@ -43,8 +43,8 @@ pub struct KillSwitchHotkey {
 
 impl KillSwitchHotkey {
     /// Registra los atajos. `on_press` corre en el hilo del atajo, sin esperar a la UI (detiene
-    /// video y entrada al instante); `ctx` se usa despues para despertar la UI.
-    pub fn arm(ctx: egui::Context, on_press: Arc<dyn Fn() + Send + Sync>) -> Self {
+    /// video y entrada al instante); `wake` se llama despues para despertar la UI.
+    pub fn arm(wake: Arc<dyn Fn() + Send + Sync>, on_press: Arc<dyn Fn() + Send + Sync>) -> Self {
         let pressed = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel::<(u32, Vec<&'static str>)>();
         let thread_pressed = Arc::clone(&pressed);
@@ -52,7 +52,7 @@ impl KillSwitchHotkey {
         let thread_abandoned = Arc::clone(&abandoned);
         let mut join = std::thread::Builder::new()
             .name("kill-switch-hotkey".to_string())
-            .spawn(move || hotkey_thread(ctx, on_press, thread_pressed, thread_abandoned, tx))
+            .spawn(move || hotkey_thread(wake, on_press, thread_pressed, thread_abandoned, tx))
             .ok();
         let (thread_id, armed) = match rx.recv_timeout(Duration::from_secs(2)) {
             // Sin ningun atajo registrado el hilo termina solo: no hay a quien avisar.
@@ -111,7 +111,7 @@ impl Drop for KillSwitchHotkey {
 }
 
 fn hotkey_thread(
-    ctx: egui::Context,
+    wake: Arc<dyn Fn() + Send + Sync>,
     on_press: Arc<dyn Fn() + Send + Sync>,
     pressed: Arc<AtomicBool>,
     abandoned: Arc<AtomicBool>,
@@ -156,7 +156,7 @@ fn hotkey_thread(
             if msg.message == WM_HOTKEY {
                 on_press();
                 pressed.store(true, Ordering::SeqCst);
-                ctx.request_repaint();
+                wake();
             }
         }
         for id in ids {

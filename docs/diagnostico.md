@@ -24,7 +24,7 @@ Lo que reúne el recolector (cada sonda es un evento `probe` del contrato; `prod
 | `sac_state` | Estado de Smart App Control (0 desactivado, 1 activo, 2 evaluación). Si Windows no tiene la clave, la sonda se omite y el resumen lo dice. |
 | `video` | Hasta 8 controladores de video: nombre y versión del controlador. |
 | `event` | Hasta 20 eventos de las últimas 24 horas, de AppLocker, integridad de código, Defender y errores de aplicación, **que mencionen el nombre del ejecutable diagnosticado**. Solo campos estructurados: proveedor, ID del evento, nivel, antigüedad en minutos, hasta 4 códigos numéricos (los que fija la tabla de abajo, según proveedor e ID), nombre del módulo (sin ruta) y desplazamiento. Nunca el mensaje renderizado ni propiedades de texto libre. |
-| `launch` | Solo si el ejecutable es el Setup **y** el script corre elevado: lanza el Setup con `--list-relays` (no abre la interfaz), con espera de 15 segundos como máximo, y registra el código de salida (por ejemplo `3221225781` = `0xC0000135`, DLL no encontrada) o, si Windows no pudo crear el proceso, el código de error de Windows. Sin elevación registra `attempted` = `false`: el Setup pide elevación y el error 740 se confundiría con un bloqueo. |
+| `launch` | Solo si el ejecutable es el Setup **y** el script corre elevado: lanza el Setup con `--dry-run --uninstall` (no abre la interfaz ni modifica nada), con espera de 15 segundos como máximo, y registra el código de salida (por ejemplo `3221225781` = `0xC0000135`, DLL no encontrada) o, si Windows no pudo crear el proceso, el código de error de Windows. Sin elevación registra `attempted` = `false`: el Setup pide elevación y el error 740 se confundiría con un bloqueo. |
 | `pending_runs` | Los `run` de rastros de `awawa-diag` que el script subió en esa ejecución (hasta 8), para vincularlos al código de diagnóstico. |
 
 **Códigos (`codes`) de la sonda `event`.** El script no toma "los primeros enteros" de un evento: para cada proveedor e ID consulta una tabla explícita (`$script:DiagEventCodes` en `Awawa-Diagnostico.ps1`) que dice qué propiedades de la plantilla del evento van a `codes` y en qué orden. Solo entran estado/NTSTATUS, códigos de error o de excepción, niveles de firma o de política y la acción; nunca longitudes, PID, GUID, rutas ni texto. Los valores se guardan sin signo y en decimal. Una propiedad ausente o que no sea numérica se omite sin romper la sonda.
@@ -51,7 +51,7 @@ Cada corrida instrumentada tiene un `run` aleatorio (su código de diagnóstico 
 
 | Programa | Modo | Cuándo se inicia | Etapas que emite | Fallos (`fatal`) |
 |---|---|---|---|---|
-| Instalador (`Awawa-Setup`) | `full` | Solo en la ruta de interfaz, tras interpretar los argumentos: `--dry-run`, `--list-relays` y el error de uso no crean rastro ni envían nada. | `cli_parsed`, `probe_dxgi`, `gui_init`, `ui_ready`, `plan_start`, `plan_done`; además las sondas `dxgi_adapters` y `exe_hash`. | `gui_init` si la interfaz no inicia (con diálogo). `plan_run` si falla el plan de instalación, con la acción, el índice del paso y, solo si es la acción de ejecutar, su etiqueta fija (sin diálogo: la interfaz ya muestra el fallo). |
+| Instalador (`Awawa-Setup`) | `full` | Solo en la ruta de interfaz, tras interpretar los argumentos: `--dry-run` y el error de uso no crean rastro ni envían nada. | `cli_parsed`, `probe_dxgi`, `gui_init`, `ui_ready`, `plan_start`, `plan_done`; además las sondas `dxgi_adapters` y `exe_hash`. | `gui_init` si la interfaz no inicia (con diálogo). `plan_run` si falla el plan de instalación, con la acción, el índice del paso y, solo si es la acción de ejecutar, su etiqueta fija (sin diálogo: la interfaz ya muestra el fallo). |
 | Host (`awawa-host`) | `full` | Al inicio de `main`, en todas las ejecuciones. | `gui_init`, `ui_ready`. | `gui_init` si la interfaz no inicia (con diálogo). |
 | Operador (`awawa-operator`) | `full` | Tras interpretar los argumentos: el error de uso (código 2) no crea rastro. | `gui_init`, `ui_ready`. | `gui_init` si la interfaz no inicia (con diálogo). |
 | Agente de sesión (`awawa-session-agent`) | `failure_only` | Tras validar `--pipe`; nunca con `--once`. | `gui_init`, `ui_ready` (quedan en el rastro; solo salen a la red si hay un `fatal`). | Ver abajo. Nunca hay diálogo. |
@@ -124,11 +124,11 @@ Si AppLocker, el modo restringido de lenguaje o un antivirus bloquean el propio 
 1. **¿El proceso arranca?** Desde una consola elevada, en la carpeta del Setup:
 
    ```powershell
-   & .\Awawa-Setup-<versión>.exe --list-relays | Out-Host
+   & .\Awawa-Setup-<versión>.exe --dry-run --uninstall | Out-Host
    '{0} (0x{0:X8})' -f $LASTEXITCODE
    ```
 
-   Si imprime el catálogo de relays con código 0, el proceso sí arranca y el fallo está en la interfaz gráfica (el adaptador de video). Un Setup anterior al catálogo responde con el error de uso (código 2): también arranca. `0xC0000135` (DLL no encontrada) o un error de Windows al lanzarlo indican otra causa.
+   Si imprime el plan simulado con código 0, el proceso sí arranca y el fallo está en la interfaz gráfica (el adaptador de video). `0xC0000135` (DLL no encontrada) o un error de Windows al lanzarlo indican otra causa.
 2. **Visor de eventos**, registro *Aplicación* (`eventvwr.msc`): buscar un "Error de aplicación" (Application Error) a nombre del Setup. El código de excepción distingue una DLL diferida ausente (`0xc06d007e` y `0xc06d007f`, o `0xc0000135`) de un cierre dentro del controlador gráfico (`0xc0000005`, con el nombre de la DLL del controlador). Anotar código de excepción, nombre del módulo con errores y desplazamiento.
 3. **Si no hay proceso ni evento de error:** en Seguridad de Windows revisar *Protección antivirus y contra amenazas* > *Historial de protección* y el estado de *Smart App Control* (Control de aplicaciones y del navegador). En el Visor de eventos revisar `Aplicaciones y servicios > Microsoft > Windows > AppLocker` y `CodeIntegrity > Operational`. SmartScreen no deja evento por defecto: su bloqueo se infiere de la marca de descarga (propiedades del archivo: "Desbloquear"), la falta de firma y la ausencia del proceso.
 

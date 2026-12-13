@@ -12,6 +12,10 @@ use awawa_protocol::unattended::{
     PasswordKdf, UnattendedAuthenticator, UnattendedAuthorization, UnattendedCredentialState,
     UnattendedError, UnattendedStatus,
 };
+use awawa_protocol::{
+    PakeRejectReason, PendingPakeAttempt, ServiceHelloRejection, ServicePakeOutcome,
+    UnattendedHello, UnattendedHelloReply, UnattendedPakeConfirm,
+};
 
 use awawa_protocol::audit::{AuditEvent, AuditRecord, AuditSink, AuditSinkError};
 
@@ -98,6 +102,59 @@ pub fn authenticate_unattended(
                 retry_after_secs: retry_after.as_secs().max(1),
             }
         }
+        Err(_) => AuditEvent::AuthFailed,
+    };
+    let record = AuditRecord::new(unix_ms_now(), event, operator).with_source(source);
+    sink.write_record(&record)
+        .map_err(ServiceAuthError::Audit)?;
+    outcome
+}
+
+/// Fase 1 de desatendido v2: recarga el verificador vigente del disco y genera el desafío PAKE
+/// (o desafío ficticio estable si el acceso no está configurado, fue revocado o el almacén falló).
+pub fn begin_unattended_v2(
+    store: &VerifierFileStore,
+    authenticator: &mut UnattendedAuthenticator,
+    source: &str,
+    hello: &UnattendedHello,
+    expected_target_id: u32,
+    identity_seed: &[u8; 32],
+) -> Result<(PendingPakeAttempt, UnattendedHelloReply), ServiceHelloRejection> {
+    // Si la recarga falla, `reload_credentials` deja credenciales en `NotConfigured`, de modo que
+    // `begin_pake_v2` emite un desafío ficticio indistinguible; el fallo de almacén se audita y
+    // rechaza al concluir.
+    let _ = reload_credentials(store, authenticator);
+    authenticator.begin_pake_v2(source, hello, expected_target_id, identity_seed)
+}
+
+/// Fase 2 de desatendido v2: bajo el mismo bloqueo del autenticador, recarga el verificador del
+/// disco, revalida generación/salt/dk, verifica la confirmación del operador y audita siempre un
+/// único registro sin secretos.
+#[allow(clippy::too_many_arguments)]
+pub fn finish_unattended_v2(
+    store: &VerifierFileStore,
+    authenticator: &mut UnattendedAuthenticator,
+    sink: &mut dyn AuditSink,
+    operator: &str,
+    source: &str,
+    pending: PendingPakeAttempt,
+    confirm: &UnattendedPakeConfirm,
+    now: Instant,
+) -> Result<ServicePakeOutcome, ServiceAuthError> {
+    let outcome = match reload_credentials(store, authenticator) {
+        Err(e) => Err(ServiceAuthError::Store(e)),
+        Ok(()) => Ok(authenticator.finish_pake_v2(pending, confirm, now)),
+    };
+    let event = match &outcome {
+        Ok(ServicePakeOutcome::Granted { .. }) => AuditEvent::AuthSucceeded,
+        Ok(ServicePakeOutcome::Rejected {
+            reason: PakeRejectReason::Throttled { retry_after, .. },
+            ..
+        }) => AuditEvent::AuthThrottled {
+            retry_after_secs: retry_after.as_secs().max(1),
+        },
+        Ok(ServicePakeOutcome::Rejected { .. }) => AuditEvent::AuthFailed,
+        Err(ServiceAuthError::Store(_)) => AuditEvent::VerifierRejected,
         Err(_) => AuditEvent::AuthFailed,
     };
     let record = AuditRecord::new(unix_ms_now(), event, operator).with_source(source);
@@ -382,5 +439,138 @@ mod tests {
             Instant::now(),
         );
         assert!(matches!(r, Err(ServiceAuthError::Audit(_))));
+    }
+
+    #[test]
+    fn v2_interopera_con_service_kdf_real_en_argon2id_y_pbkdf2_heredado() {
+        use awawa_protocol::{
+            OperatorUnattendedV2Handshake, PasswordVerifierRecord, UnattendedPakeReply,
+        };
+        use zeroize::Zeroizing;
+
+        let tmp = TempDir::new("v2-real-kdf");
+        let dir = safe_dir(&tmp);
+        let store = store_in(&dir);
+        let kdf = ServiceKdf;
+        let mut admin_sink = MemoryAuditSink::new();
+        let mut sink = MemoryAuditSink::new();
+        let pw = "Clave-Argon2id-Real-2026!";
+        let seed = [0x33u8; 32];
+        let target = 555_444_333;
+
+        // 1. Registro Argon2id real.
+        AdminOps {
+            store: &store,
+            kdf: &kdf,
+            sink: &mut admin_sink,
+            operator: "admin:test",
+        }
+        .set_password(pw)
+        .unwrap();
+        let mut auth = UnattendedAuthenticator::default();
+        let (op_h, hello) = OperatorUnattendedV2Handshake::start(target, "Tecnico").unwrap();
+        let (pending, challenge) =
+            begin_unattended_v2(&store, &mut auth, "relay", &hello, target, &seed).unwrap();
+        let (op_wait, confirm) = op_h
+            .handle_reply(&challenge, Zeroizing::new(pw.to_owned()), &kdf)
+            .unwrap();
+        let outcome = finish_unattended_v2(
+            &store,
+            &mut auth,
+            &mut sink,
+            "Tecnico",
+            "relay",
+            pending,
+            &confirm,
+            Instant::now(),
+        )
+        .unwrap();
+        let ServicePakeOutcome::Granted { session, reply, .. } = outcome else {
+            panic!("debe conceder con Argon2id real");
+        };
+        let op_session = op_wait.handle_verdict(&reply).unwrap();
+        assert_eq!(session.sas, op_session.sas);
+        assert!(sink.lines.last().unwrap().contains("auth_succeeded"));
+
+        // 2. Vector PBKDF2 heredado v1 (sin cambiar formato) autentica por v2 con ServiceKdf real.
+        let v1_bytes: Vec<u8> = (0..crate::kdf_argon2::V1_VECTOR_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&crate::kdf_argon2::V1_VECTOR_HEX[i..i + 2], 16).unwrap())
+            .collect();
+        let v1_rec = PasswordVerifierRecord::from_bytes(&v1_bytes).unwrap();
+        store.save(&v1_rec).unwrap();
+
+        let (op_h2, hello2) = OperatorUnattendedV2Handshake::start(target, "Tecnico").unwrap();
+        let (pending2, challenge2) =
+            begin_unattended_v2(&store, &mut auth, "relay", &hello2, target, &seed).unwrap();
+        let (op_wait2, confirm2) = op_h2
+            .handle_reply(
+                &challenge2,
+                Zeroizing::new("Clave-Version1-Heredada".to_owned()),
+                &kdf,
+            )
+            .unwrap();
+        let outcome2 = finish_unattended_v2(
+            &store,
+            &mut auth,
+            &mut sink,
+            "Tecnico",
+            "relay",
+            pending2,
+            &confirm2,
+            Instant::now(),
+        )
+        .unwrap();
+        let ServicePakeOutcome::Granted {
+            session: s2,
+            reply: r2,
+            ..
+        } = outcome2
+        else {
+            panic!("debe conceder con vector PBKDF2 heredado");
+        };
+        let op2 = op_wait2.handle_verdict(&r2).unwrap();
+        assert_eq!(s2.sas, op2.sas);
+
+        // 3. Rotacion entre desafio y confirmacion rechaza sin sesion y audita AuthFailed.
+        let (op_h3, hello3) = OperatorUnattendedV2Handshake::start(target, "Tecnico").unwrap();
+        let (pending3, challenge3) =
+            begin_unattended_v2(&store, &mut auth, "relay", &hello3, target, &seed).unwrap();
+        let (_, confirm3) = op_h3
+            .handle_reply(
+                &challenge3,
+                Zeroizing::new("Clave-Version1-Heredada".to_owned()),
+                &kdf,
+            )
+            .unwrap();
+        AdminOps {
+            store: &store,
+            kdf: &kdf,
+            sink: &mut admin_sink,
+            operator: "admin:test",
+        }
+        .change_password("Clave-Rotada-En-Vuelo-2026!")
+        .unwrap();
+        let outcome3 = finish_unattended_v2(
+            &store,
+            &mut auth,
+            &mut sink,
+            "Tecnico",
+            "relay",
+            pending3,
+            &confirm3,
+            Instant::now(),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome3,
+            ServicePakeOutcome::Rejected {
+                reason: PakeRejectReason::VerifierChanged,
+                reply: UnattendedPakeReply::Rejected {
+                    retry_after_secs: None
+                }
+            }
+        ));
+        assert!(sink.lines.last().unwrap().contains("auth_failed"));
     }
 }

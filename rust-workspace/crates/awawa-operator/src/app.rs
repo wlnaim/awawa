@@ -1,9 +1,10 @@
 //! Capa egui del operador. Solo dibuja y delega toda la logica en los modulos puros
 //! (`form`, `session`, `viewport`, `input_capture`, `frame`).
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use awawa_protocol::RemoteInputCommand;
+use awawa_protocol::{RemoteInputCommand, SessionId};
 use egui::scroll_area::{DragScroll, ScrollSource};
 use egui::{
     Align, Button, Color32, EventFilter, Key, Layout, RichText, ScrollArea, Sense, Stroke,
@@ -18,6 +19,7 @@ use crate::input_capture::{InputCapture, ViewContext};
 use crate::keymap::{self, ClipboardAction};
 use crate::session::{Phase, SessionModel, TickOutcome};
 use crate::splash::Splash;
+use crate::stations::{StationBook, UpsertOutcome};
 use crate::transport::{FrameUpdate, OperatorTransport, TransportEvent, TransportFactory};
 use crate::viewport::{self, MonitorSelection, ScaleMode};
 
@@ -30,9 +32,6 @@ const LOCAL_APPROVAL_NOTICE: &str =
     "El equipo remoto requiere aprobación local (escritorio seguro); el control está en pausa";
 /// Tope de eventos del transporte por cuadro: el resto queda para el siguiente.
 const MAX_EVENTS_PER_FRAME: usize = 64;
-
-/// Mensaje si se intenta el modo desatendido sin clave fijada (la UI no lo ofrece sin ella).
-const UNATTENDED_NEEDS_KEY: &str = "El modo desatendido requiere iniciar con --host-key <archivo>.";
 
 fn password_field_id() -> egui::Id {
     egui::Id::unique("connect_form_password")
@@ -52,8 +51,14 @@ pub struct OperatorApp {
     /// se toca en `ui`: con la ventana minimizada eframe corre solo `logic` y no retira los
     /// deltas de textura, que se acumularian sin tope.
     pending_frame: Option<FrameUpdate>,
-    /// Huella de la clave del servicio cargada con `--host-key`; sin ella no hay modo desatendido.
+    /// Huella de la clave del servicio cargada con `--host-key` (modo legado v1).
     host_key_fingerprint: Option<String>,
+    /// Libreta local de estaciones desatendidas (solo ID y alias, nunca contraseñas).
+    station_book: StationBook,
+    station_book_path: Option<PathBuf>,
+    station_notice: Option<String>,
+    pending_station: Option<(SessionId, String)>,
+    focus_password_next: bool,
     splash: Option<Splash>,
 }
 
@@ -80,8 +85,20 @@ impl OperatorApp {
             texture: None,
             pending_frame: None,
             host_key_fingerprint: None,
+            station_book: StationBook::default(),
+            station_book_path: None,
+            station_notice: None,
+            pending_station: None,
+            focus_password_next: false,
             splash: None,
         }
+    }
+
+    /// Configura la ruta de persistencia de la libreta local de estaciones y la carga si existe.
+    pub fn with_station_book_path(mut self, path: PathBuf) -> Self {
+        self.station_book = StationBook::load_or_empty(&path);
+        self.station_book_path = Some(path);
+        self
     }
 
     /// Muestra la pantalla de presentacion al arrancar (las pruebas la omiten).
@@ -118,13 +135,10 @@ impl OperatorApp {
     }
 
     fn connect(&mut self) {
-        if self.form.mode == ConnectMode::Unattended && self.host_key_fingerprint.is_none() {
-            self.form_error = Some(UNATTENDED_NEEDS_KEY.to_string());
-            return;
-        }
         match form::validate(&self.form) {
             Ok(params) => {
                 self.form_error = None;
+                self.station_notice = None;
                 // La contrasena sale del formulario (memoria y historial de deshacer del campo)
                 // en cuanto se entrega al transporte.
                 self.form.password.zeroize();
@@ -135,8 +149,14 @@ impl OperatorApp {
                 self.texture = None;
                 self.pending_frame = None;
                 match params.mode {
-                    ConnectMode::OnDemand => self.model.begin_connect(),
-                    ConnectMode::Unattended => self.model.begin_connect_unattended(),
+                    ConnectMode::OnDemand => {
+                        self.pending_station = None;
+                        self.model.begin_connect();
+                    }
+                    ConnectMode::Unattended => {
+                        self.pending_station = Some((params.session_id, self.form.alias.clone()));
+                        self.model.begin_connect_unattended();
+                    }
                 }
                 self.transport = Some((self.factory)(params, self.ctx.clone()));
             }
@@ -157,6 +177,24 @@ impl OperatorApp {
         {
             handled += 1;
             let accepted = self.model.on_event(&event, now);
+            if self.model.is_unattended()
+                && matches!(event, TransportEvent::UnattendedGranted { .. })
+                && let Some((id, alias)) = self.pending_station.take()
+            {
+                match self.station_book.upsert(id, &alias) {
+                    UpsertOutcome::Added | UpsertOutcome::Updated => {
+                        if let Some(path) = &self.station_book_path {
+                            let _ = self.station_book.save(path);
+                        }
+                    }
+                    UpsertOutcome::Full => {
+                        self.station_notice = Some(
+                            "La libreta local de estaciones está llena; esta estación no se guardó."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
             if let (true, TransportEvent::Frame(update)) = (accepted, event) {
                 self.pending_frame = Some(match self.pending_frame.take() {
                     Some(pending) => pending.merge(update),
@@ -204,28 +242,21 @@ impl OperatorApp {
         egui::CentralPanel::default_margins().show(ui, |ui| {
             ui.heading("Solicitar control remoto");
             ui.add_space(8.0);
-            let has_key = self.host_key_fingerprint.is_some();
             ui.horizontal(|ui| {
                 ui.label("Modo");
                 ui.selectable_value(&mut self.form.mode, ConnectMode::OnDemand, "Bajo demanda");
-                ui.add_enabled_ui(has_key, |ui| {
-                    ui.selectable_value(
-                        &mut self.form.mode,
-                        ConnectMode::Unattended,
-                        "Equipo desatendido",
-                    );
-                });
+                ui.selectable_value(
+                    &mut self.form.mode,
+                    ConnectMode::Unattended,
+                    "Equipo desatendido",
+                );
             });
             let unattended = self.form.mode == ConnectMode::Unattended;
-            match (&self.host_key_fingerprint, unattended) {
-                (Some(fingerprint), true) => {
-                    ui.label("Huella de la clave fijada del equipo (compárela con la del administrador):");
-                    ui.label(RichText::new(fingerprint).monospace().strong());
-                }
-                (None, _) => {
-                    ui.label("Para el modo desatendido inicie con --host-key <archivo>.");
-                }
-                _ => {}
+            if let (Some(fingerprint), true) = (&self.host_key_fingerprint, unattended) {
+                ui.label(
+                    "Huella de la clave fijada del equipo (compárela con la del administrador):",
+                );
+                ui.label(RichText::new(fingerprint).monospace().strong());
             }
             ui.add_space(8.0);
             let mut submit = false;
@@ -233,7 +264,11 @@ impl OperatorApp {
                 .num_columns(2)
                 .spacing([12.0, 10.0])
                 .show(ui, |ui| {
-                    ui.label(if unattended { "ID del equipo" } else { "ID del cliente" });
+                    ui.label(if unattended {
+                        "ID del equipo"
+                    } else {
+                        "ID del cliente"
+                    });
                     let id = ui.add(
                         TextEdit::singleline(&mut self.form.session_id)
                             .hint_text("482-910-337")
@@ -253,6 +288,10 @@ impl OperatorApp {
                             })
                             .desired_width(260.0),
                     );
+                    if self.focus_password_next {
+                        pw.request_focus();
+                        self.focus_password_next = false;
+                    }
                     ui.end_row();
 
                     ui.label("Nombre del agente");
@@ -260,8 +299,22 @@ impl OperatorApp {
                         .add(TextEdit::singleline(&mut self.form.agent_name).desired_width(260.0));
                     ui.end_row();
 
+                    let alias_lost = if unattended {
+                        ui.label("Alias (opcional)");
+                        let alias_resp = ui.add(
+                            TextEdit::singleline(&mut self.form.alias)
+                                .hint_text("Ej. Recepción")
+                                .desired_width(260.0),
+                        );
+                        ui.end_row();
+                        alias_resp.lost_focus()
+                    } else {
+                        false
+                    };
+
                     let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                    submit = enter && (id.lost_focus() || pw.lost_focus() || name.lost_focus());
+                    submit = enter
+                        && (id.lost_focus() || pw.lost_focus() || name.lost_focus() || alias_lost);
                 });
             ui.add_space(8.0);
             ui.label("Se solicitará ver la pantalla y controlar mouse y teclado.");
@@ -277,6 +330,46 @@ impl OperatorApp {
             if let Some(error) = &self.form_error {
                 ui.add_space(6.0);
                 ui.colored_label(Color32::from_rgb(200, 60, 60), error);
+            }
+            if let Some(notice) = &self.station_notice {
+                ui.add_space(4.0);
+                ui.colored_label(Color32::from_rgb(180, 130, 40), notice);
+            }
+            if unattended && !self.station_book.entries().is_empty() {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(RichText::new("Equipos guardados").strong());
+                let mut select: Option<(String, String)> = None;
+                let mut remove_id: Option<SessionId> = None;
+                ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    for entry in self.station_book.entries() {
+                        ui.horizontal(|ui| {
+                            let id_str = entry.id.formatted();
+                            let title = if entry.alias.is_empty() {
+                                id_str.clone()
+                            } else {
+                                format!("{} ({id_str})", entry.alias)
+                            };
+                            if ui.button(title).clicked() {
+                                select = Some((id_str, entry.alias.clone()));
+                            }
+                            if ui.small_button("Quitar").clicked() {
+                                remove_id = Some(entry.id);
+                            }
+                        });
+                    }
+                });
+                if let Some((id_str, alias)) = select {
+                    self.form.session_id = id_str;
+                    self.form.alias = alias;
+                    self.focus_password_next = true;
+                }
+                if let Some(id) = remove_id {
+                    self.station_book.remove(id);
+                    if let Some(path) = &self.station_book_path {
+                        let _ = self.station_book.save(path);
+                    }
+                }
             }
             if submit {
                 self.connect();
@@ -584,7 +677,7 @@ impl eframe::App for OperatorApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.close_transport();
     }
 }
@@ -1021,12 +1114,47 @@ mod tests {
     }
 
     #[test]
-    fn unattended_connect_needs_the_pinned_key() {
-        let (app, modes) = connect_with_mode(ConnectMode::Unattended, None);
-        assert!(modes.borrow().is_empty(), "sin clave fijada no se conecta");
-        assert!(app.transport.is_none());
-        assert_eq!(app.form_error.as_deref(), Some(UNATTENDED_NEEDS_KEY));
-        assert_eq!(*app.model.phase(), Phase::Form);
+    fn unattended_connect_works_without_pinned_key_and_saves_station_on_grant() {
+        let dir = std::env::temp_dir().join(format!("awawa-op-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let book_path = dir.join("stations.txt");
+
+        let modes = Rc::new(RefCell::new(Vec::new()));
+        let for_factory = Rc::clone(&modes);
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        let shared_for_test = Rc::clone(&shared);
+        let factory: TransportFactory = Box::new(move |params, _ctx| {
+            for_factory.borrow_mut().push(params.mode);
+            Box::new(FakeTransport(Rc::clone(&shared))) as Box<dyn OperatorTransport>
+        });
+        let mut app = OperatorApp::new(egui::Context::default(), factory)
+            .with_station_book_path(book_path.clone());
+        app.form.mode = ConnectMode::Unattended;
+        app.form.session_id = "482-910-337".to_string();
+        app.form.password = "clave-larga-del-equipo".to_string();
+        app.form.alias = "Servidor Caja".to_string();
+        app.connect();
+
+        assert_eq!(*modes.borrow(), vec![ConnectMode::Unattended]);
+        assert!(app.model.is_unattended());
+        assert!(matches!(app.model.phase(), Phase::Waiting { .. }));
+        assert!(app.form.password.is_empty() || app.form.password.chars().all(|c| c == ' '));
+
+        shared_for_test
+            .borrow_mut()
+            .events
+            .push_back(TransportEvent::UnattendedGranted {
+                fingerprint: "0102-0304-0506-0708".to_string(),
+            });
+        app.poll_transport();
+
+        assert_eq!(app.station_book.entries().len(), 1);
+        assert_eq!(app.station_book.entries()[0].id.formatted(), "482-910-337");
+        assert_eq!(app.station_book.entries()[0].alias, "Servidor Caja");
+        let saved = std::fs::read_to_string(&book_path).unwrap();
+        assert!(saved.contains("482-910-337") && saved.contains("Servidor Caja"));
+        assert!(!saved.contains("clave-larga-del-equipo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

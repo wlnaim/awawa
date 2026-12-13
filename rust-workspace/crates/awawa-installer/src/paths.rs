@@ -75,9 +75,21 @@ impl Layout {
         self.relay_data_dir.join("relay-cert.der")
     }
 
-    /// Carpeta de los datos importados por el Agente de soporte (solo escribible por Administradores).
+    pub fn relay_auth_file(&self) -> PathBuf {
+        self.relay_data_dir.join("relay-auth.bin")
+    }
+
+    /// Carpeta de los datos de conexion en Program Files (solo escribible por Administradores).
     pub fn operator_conn_dir(&self) -> PathBuf {
         self.install_dir.join("conexion")
+    }
+
+    pub fn host_relay_secret(&self) -> PathBuf {
+        self.operator_conn_dir().join("host-relay.secret")
+    }
+
+    pub fn operator_relay_secret(&self) -> PathBuf {
+        self.operator_conn_dir().join("relay.secret")
     }
 
     pub fn tool(&self, name: &str) -> PathBuf {

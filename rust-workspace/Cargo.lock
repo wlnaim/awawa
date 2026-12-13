@@ -454,7 +454,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awawa-diag"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "awawa-diag",
  "sha2 0.11.1",
@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "awawa-host"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "awawa-diag",
  "awawa-protocol",
@@ -479,10 +479,11 @@ dependencies = [
 
 [[package]]
 name = "awawa-installer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "awawa-diag",
  "awawa-protocol",
+ "awawa-relay",
  "awawa-service",
  "eframe",
  "egui",
@@ -494,11 +495,12 @@ dependencies = [
 
 [[package]]
 name = "awawa-operator"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "awawa-diag",
  "awawa-protocol",
  "awawa-relay",
+ "awawa-service",
  "capture-win",
  "eframe",
  "egui",
@@ -510,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "awawa-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -525,8 +527,9 @@ dependencies = [
 
 [[package]]
 name = "awawa-relay"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
+ "argon2",
  "awawa-protocol",
  "awawa-relay",
  "dashmap",
@@ -545,7 +548,7 @@ dependencies = [
 
 [[package]]
 name = "awawa-service"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "argon2",
  "awawa-diag",
@@ -748,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "capture-win"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "awawa-protocol",
  "windows",
@@ -778,6 +781,15 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "cgl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ced0551234e87afee12411d535648dd89d2e7f34c78b753395567aff3d447ff"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "chacha20"
@@ -1206,6 +1218,10 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "egui_glow",
+ "glow",
+ "glutin",
+ "glutin-winit",
  "image",
  "js-sys",
  "log",
@@ -1289,6 +1305,19 @@ dependencies = [
  "web-time",
  "windows-sys 0.61.2",
  "winit",
+]
+
+[[package]]
+name = "egui_glow"
+version = "0.37.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9275ca5cc35a6b7c94e0e8cedf22542f66cb0cf45ed8ab2657c78ff49fec7268"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "glow",
+ "log",
+ "profiling",
 ]
 
 [[package]]
@@ -1709,6 +1738,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "glutin"
+version = "0.32.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12124de845cacfebedff80e877bb37b5b75c34c5a4c89e47e1cdd67fb6041325"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg_aliases",
+ "cgl",
+ "dispatch2",
+ "glutin_egl_sys",
+ "glutin_wgl_sys",
+ "libloading",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "once_cell",
+ "raw-window-handle",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "glutin-winit"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85edca7075f8fc728f28cb8fbb111a96c3b89e930574369e3e9c27eb75d3788f"
+dependencies = [
+ "cfg_aliases",
+ "glutin",
+ "raw-window-handle",
+ "winit",
+]
+
+[[package]]
+name = "glutin_egl_sys"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c4680ba6195f424febdc3ba46e7a42a0e58743f2edb115297b86d7f8ecc02d2"
+dependencies = [
+ "gl_generator",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
 name = "glutin_wgl_sys"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1905,7 +1978,7 @@ dependencies = [
 
 [[package]]
 name = "input-win"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "awawa-protocol",
  "windows",
@@ -2390,6 +2463,7 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]

@@ -15,23 +15,29 @@ use awawa_protocol::{
     SessionId, WaitingForRequest,
 };
 use awawa_relay::{
-    BridgeDirection, ByteTap, ClientError, ClientRequest, MAX_VIDEO_STREAMS, RelayClient,
-    RelayClock, RelayConfig, RelayError, RelayHandle, RelayIdentity, RelayPin, RelayResponse,
-    RelayServer, RelayedStream, StreamError, VideoReceiver,
+    BridgeDirection, ByteTap, ClientError, ClientRequest, MAX_VIDEO_STREAMS, RelayAuthVerifier,
+    RelayClient, RelayClock, RelayConfig, RelayCredential, RelayError, RelayHandle, RelayIdentity,
+    RelayResponse, RelayServer, RelayedStream, StreamError, VideoReceiver,
 };
 use governor::clock::FakeRelativeClock;
+
+const RELAY_PW: &str = "Clave-Integracion-Relay-2026!";
 
 type Captured = Arc<Mutex<Vec<(BridgeDirection, Vec<u8>)>>>;
 
 struct TestRelay {
     addr: SocketAddr,
-    pin: RelayPin,
+    password: String,
     handle: RelayHandle,
 }
 
 impl TestRelay {
     fn client(&self) -> RelayClient {
-        RelayClient::new(self.addr, self.pin.clone()).expect("cliente del relay")
+        self.client_with_password(&self.password)
+    }
+
+    fn client_with_password(&self, pw: &str) -> RelayClient {
+        RelayClient::new(self.addr, RelayCredential::for_tests(pw)).expect("cliente del relay")
     }
 }
 
@@ -43,14 +49,15 @@ impl Drop for TestRelay {
 
 fn start(config: RelayConfig) -> TestRelay {
     let identity = RelayIdentity::generate().expect("identidad");
-    let server =
-        RelayServer::bind("127.0.0.1:0".parse().unwrap(), &identity, config).expect("bind");
+    let verifier = RelayAuthVerifier::from_password_for_tests(RELAY_PW).expect("verificador");
+    let server = RelayServer::bind("127.0.0.1:0".parse().unwrap(), &identity, verifier, config)
+        .expect("bind");
     let addr = server.local_addr().expect("direccion local");
     let handle = server.handle();
     tokio::spawn(server.run());
     TestRelay {
         addr,
-        pin: identity.pin(),
+        password: RELAY_PW.to_owned(),
         handle,
     }
 }
@@ -507,15 +514,324 @@ async fn host_disconnect_frees_the_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_rejects_any_certificate_other_than_the_pinned_one() {
+async fn wrong_relay_password_is_rejected_without_creating_slot() {
     let relay = start(RelayConfig::default());
-    let impostor = RelayIdentity::generate().unwrap().pin();
-    let client = RelayClient::new(relay.addr, impostor).unwrap();
+    let bad = relay.client_with_password("Contrasena-Incorrecta-2026!");
     assert!(matches!(
-        client.register_host(sid("123-123-123")).await,
-        Err(ClientError::Connect(_))
+        bad.register_host(sid("123-123-123")).await,
+        Err(ClientError::AuthRejected)
     ));
     assert_eq!(relay.handle.waiting_slots(), 0);
+}
+
+#[derive(Debug)]
+struct AcceptAnyCertForTest;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyCertForTest {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn raw_quic_client(alpn: &[u8]) -> quinn::Endpoint {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertForTest))
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    let quic = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic)));
+    ep
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn alpn_v1_fails_tls_handshake_and_unauthenticated_register_is_rejected() {
+    let relay = start(RelayConfig::default());
+
+    // 1. Cliente con ALPN support-relay/1 falla en el handshake TLS.
+    let v1_ep = raw_quic_client(b"support-relay/1");
+    let v1_conn = v1_ep.connect(relay.addr, "support-relay").unwrap().await;
+    assert!(v1_conn.is_err(), "ALPN support-relay/1 debe fallar en TLS");
+
+    // 2. Cliente que salta la autenticacion y envia Register directamente es rechazado sin crear slot.
+    let v2_ep = raw_quic_client(awawa_relay::ALPN);
+    let conn = v2_ep
+        .connect(relay.addr, "support-relay")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let raw_reg = encode_frame(
+        &encode_message(&ClientRequest::Register {
+            session_id: 444_555_666,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    send.write_all(&raw_reg).await.unwrap();
+    let mut buf = [0u8; 64];
+    let read_res = tokio::time::timeout(Duration::from_secs(3), recv.read(&mut buf)).await;
+    // El servidor cierra el stream/conexion sin responder Registered.
+    assert!(
+        matches!(read_res, Ok(Ok(None)) | Ok(Err(_))),
+        "esperaba cierre sin registro, llego {read_res:?}"
+    );
+    assert_eq!(relay.handle.waiting_slots(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fake_relay_and_tls_mitm_never_receive_session_id() {
+    use awawa_protocol::{
+        RELAY_TEST_KDF, RelayAuthChallengeReply, RelayAuthConfirm, RelayAuthHello, RelayAuthResult,
+    };
+
+    // Servidor QUIC impostor que simula ser un relay con ALPN v2 pero sin conocer la contrasena.
+    let fake_id = RelayIdentity::generate().unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cert = rustls::pki_types::CertificateDer::from(fake_id.cert_der().to_vec());
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        fake_id.key_pkcs8_der().to_vec(),
+    ));
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
+    tls.alpn_protocols = vec![awawa_relay::ALPN.to_vec()];
+    let quic = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let fake_srv = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(quic)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let fake_addr = fake_srv.local_addr().unwrap();
+
+    async fn read_f(r: &mut quinn::RecvStream) -> Option<Vec<u8>> {
+        let mut p = [0u8; 4];
+        r.read_exact(&mut p).await.ok()?;
+        let n = u32::from_be_bytes(p) as usize;
+        let mut b = vec![0u8; n];
+        r.read_exact(&mut b).await.ok()?;
+        Some(b)
+    }
+
+    let got_extra_frame = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let got_extra_clone = got_extra_frame.clone();
+    let fake_task = tokio::spawn(async move {
+        let incoming = fake_srv.accept().await.unwrap();
+        let conn = incoming.await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let hello_bytes = read_f(&mut recv).await.unwrap();
+        let _hello: RelayAuthHello = decode_message(&hello_bytes).unwrap();
+        // Responder un desafio con clave falsa y luego un server_confirmation falsificado.
+        let fake_verifier =
+            RelayAuthVerifier::from_password_for_tests("Otra-Clave-Totalmente-Distinta!").unwrap();
+        let (_, challenge) = awawa_protocol::RelayServerAuth::respond(
+            [0x11; 32],
+            &_hello,
+            RELAY_TEST_KDF,
+            *fake_verifier.salt(),
+            fake_verifier.dk(),
+        );
+        send.write_all(&encode_frame(&encode_message(&challenge).unwrap()).unwrap())
+            .await
+            .unwrap();
+        let confirm_bytes = read_f(&mut recv).await.unwrap();
+        let _confirm: RelayAuthConfirm = decode_message(&confirm_bytes).unwrap();
+        let bogus_ok = RelayAuthResult::Authenticated {
+            server_confirmation: [0xAB; 32],
+        };
+        send.write_all(&encode_frame(&encode_message(&bogus_ok).unwrap()).unwrap())
+            .await
+            .unwrap();
+        // La terminal NO debe enviar Register despues de una confirmacion invalida.
+        if let Ok(Some(_)) =
+            tokio::time::timeout(Duration::from_millis(500), read_f(&mut recv)).await
+        {
+            got_extra_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let client = RelayClient::new(fake_addr, RelayCredential::for_tests(RELAY_PW)).unwrap();
+    assert!(matches!(
+        client.register_host(sid("777-888-999")).await,
+        Err(ClientError::RelayUnverified)
+    ));
+    fake_task.await.unwrap();
+    assert!(
+        !got_extra_frame.load(std::sync::atomic::Ordering::SeqCst),
+        "la terminal nunca debe enviar el ID a un relay no verificado"
+    );
+
+    // 2. Intermediario TLS MITM: termina TLS a cada lado y retransmite las 4 tramas intactas.
+    let real_relay = start(RelayConfig::default());
+    let mitm_id = RelayIdentity::generate().unwrap();
+    let provider2 = Arc::new(rustls::crypto::ring::default_provider());
+    let cert2 = rustls::pki_types::CertificateDer::from(mitm_id.cert_der().to_vec());
+    let key2 = rustls::pki_types::PrivateKeyDer::Pkcs8(
+        rustls::pki_types::PrivatePkcs8KeyDer::from(mitm_id.key_pkcs8_der().to_vec()),
+    );
+    let mut tls2 = rustls::ServerConfig::builder_with_provider(provider2)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert2], key2)
+        .unwrap();
+    tls2.alpn_protocols = vec![awawa_relay::ALPN.to_vec()];
+    let quic2 = quinn::crypto::rustls::QuicServerConfig::try_from(tls2).unwrap();
+    let mitm_srv = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(quic2)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let mitm_addr = mitm_srv.local_addr().unwrap();
+    let real_addr = real_relay.addr;
+
+    let mitm_task = tokio::spawn(async move {
+        let incoming = mitm_srv.accept().await.unwrap();
+        let c_conn = incoming.await.unwrap();
+        let (mut c_send, mut c_recv) = c_conn.accept_bi().await.unwrap();
+
+        let up_ep = raw_quic_client(awawa_relay::ALPN);
+        let s_conn = up_ep
+            .connect(real_addr, "support-relay")
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut s_send, mut s_recv) = s_conn.open_bi().await.unwrap();
+
+        // Retransmitir vuelo 1, 2, 3, 4 tal cual.
+        let f1 = read_f(&mut c_recv).await.unwrap();
+        s_send.write_all(&encode_frame(&f1).unwrap()).await.unwrap();
+        let f2 = read_f(&mut s_recv).await.unwrap();
+        let _: RelayAuthChallengeReply = decode_message(&f2).unwrap();
+        c_send.write_all(&encode_frame(&f2).unwrap()).await.unwrap();
+        let f3 = read_f(&mut c_recv).await.unwrap();
+        s_send.write_all(&encode_frame(&f3).unwrap()).await.unwrap();
+        let f4 = read_f(&mut s_recv).await.unwrap();
+        c_send.write_all(&encode_frame(&f4).unwrap()).await.unwrap();
+        let _ = c_send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), c_send.stopped()).await;
+    });
+
+    let victim = RelayClient::new(mitm_addr, RelayCredential::for_tests(RELAY_PW)).unwrap();
+    assert!(matches!(
+        victim.register_host(sid("888-999-111")).await,
+        Err(ClientError::AuthRejected | ClientError::RelayUnverified)
+    ));
+    mitm_task.await.unwrap();
+    assert_eq!(real_relay.handle.waiting_slots(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auth_failure_throttle_and_total_inflight_cap_behave_as_specified() {
+    let clock = FakeRelativeClock::default();
+    let relay = start(RelayConfig {
+        clock: RelayClock::manual(clock.clone()),
+        auth_failures_per_minute: 3,
+        auth_throttle_window: Duration::from_secs(60),
+        auth_throttle_spacing: Duration::from_secs(5),
+        ..RelayConfig::default()
+    });
+
+    // Muchas conexiones legitimas no disparan el limite de fallos.
+    let good = relay.client();
+    for i in 0..5u32 {
+        let reg = good
+            .register_host(sid(&format!("300-000-{:03}", 100 + i)))
+            .await
+            .expect("legitimo");
+        drop(reg);
+    }
+
+    // 3 fallos de vuelo 3 disparan la limitacion del origen (1 cada 5 s durante 60 s).
+    let bad = relay.client_with_password("Clave-Incorrecta-Para-Throttle!");
+    for _ in 0..3 {
+        assert!(matches!(
+            bad.register_host(sid("300-000-999")).await,
+            Err(ClientError::AuthRejected)
+        ));
+    }
+    assert!(matches!(
+        bad.register_host(sid("300-000-999")).await,
+        Err(ClientError::AuthRateLimited { .. })
+    ));
+
+    // Al avanzar 5 s se permite 1 intercambio; el inmediato siguiente vuelve a limitarse.
+    clock.advance(Duration::from_secs(5));
+    assert!(matches!(
+        bad.register_host(sid("300-000-999")).await,
+        Err(ClientError::AuthRejected)
+    ));
+    assert!(matches!(
+        bad.register_host(sid("300-000-999")).await,
+        Err(ClientError::AuthRateLimited { .. })
+    ));
+
+    // Al avanzar 60 s se recupera por completo.
+    clock.advance(Duration::from_secs(60));
+    let reg = good.register_host(sid("300-000-777")).await;
+    assert!(reg.is_ok(), "el origen debe recuperarse tras la ventana");
+
+    // Tope total de intercambios en curso = 1 -> el segundo simultaneo recibe AuthRateLimited.
+    let capped = start(RelayConfig {
+        max_auth_inflight_total: 1,
+        ..RelayConfig::default()
+    });
+    let raw_ep = raw_quic_client(awawa_relay::ALPN);
+    let holder_conn = raw_ep
+        .connect(capped.addr, "support-relay")
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut hold_send, _hold_recv) = holder_conn.open_bi().await.unwrap();
+    // En QUIC un stream recien abierto se materializa en el servidor al enviar al menos 1 byte.
+    hold_send.write_all(&[0x00]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let second = capped.client();
+    assert!(matches!(
+        second.register_host(sid("300-000-888")).await,
+        Err(ClientError::AuthRateLimited { .. })
+    ));
+    drop(hold_send);
 }
 
 /// Empareja un host y un operador sin handshake. Devuelve los clientes (mantienen vivos sus

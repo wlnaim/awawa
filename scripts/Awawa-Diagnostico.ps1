@@ -13,7 +13,7 @@
 # Uso (en el equipo afectado, el .exe junto a este script):
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Awawa-Diagnostico.ps1
 #   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Awawa-Diagnostico.ps1 -ExePath C:\ruta\awawa-host.exe
-# Desde una consola elevada tambien se prueba el arranque del Setup (--list-relays).
+# Desde una consola elevada tambien se prueba el arranque del Setup (--dry-run --uninstall).
 #
 # -LoadOnly: solo define las funciones (lo usa Test-AwawaDiagnostico.ps1); no recolecta nada.
 
@@ -1321,8 +1321,9 @@ function Get-DiagWin32Code {
     return 0
 }
 
-# Lanza el Setup con --list-relays (no abre la interfaz) con espera acotada. Solo elevado: el Setup
-# pide elevacion y sin ella el error 740 se confundiria con un bloqueo (observacion 9).
+# Lanza el Setup con --dry-run --uninstall (no abre la interfaz ni modifica nada) con espera
+# acotada. Solo elevado: el Setup pide elevacion y sin ella el error 740 se confundiria con un
+# bloqueo (observacion 9).
 function Invoke-DiagLaunch {
     param([string]$Path, [bool]$Elevated, [int]$TimeoutMs = 15000)
     if (-not $Elevated) { return @{ Attempted = $false; ExitCode = 0; Win32Error = 0 } }
@@ -1331,7 +1332,7 @@ function Invoke-DiagLaunch {
         # Process.Start (y no Start-Process) para conservar el codigo de error de Windows si falla.
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $Path
-        $psi.Arguments = '--list-relays'
+        $psi.Arguments = '--dry-run --uninstall'
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $p = [System.Diagnostics.Process]::Start($psi)
@@ -1459,7 +1460,7 @@ function Invoke-DiagMain {
         $events.Add((New-DiagEvent -Seq ($seq++) -TMs ([long]$sw.ElapsedMilliseconds) -Kind 'probe' -Name 'launch' -Data (New-DiagLaunchData -Attempted $l.Attempted -ExitCode $l.ExitCode -Win32Error $l.Win32Error)))
         if (-not $l.Attempted) { $summary.Add('Lanzamiento de prueba: NO se intento (ejecute este script desde una consola elevada para probar el arranque del Setup)') }
         elseif ($l.Win32Error -ne 0) { $summary.Add('Lanzamiento de prueba: el sistema no pudo crear el proceso (error de Windows ' + $l.Win32Error + ')') }
-        else { $summary.Add(('Lanzamiento de prueba (--list-relays): codigo de salida {0} (0x{1:X8})' -f $l.ExitCode, [uint32]$l.ExitCode) + $(if ($l.ExitCode -eq 3221225781) { ' = DLL no encontrada' } else { '' })) }
+        else { $summary.Add(('Lanzamiento de prueba (--dry-run --uninstall): codigo de salida {0} (0x{1:X8})' -f $l.ExitCode, [uint32]$l.ExitCode) + $(if ($l.ExitCode -eq 3221225781) { ' = DLL no encontrada' } else { '' })) }
     }
 
     # Mecanismo de envio.

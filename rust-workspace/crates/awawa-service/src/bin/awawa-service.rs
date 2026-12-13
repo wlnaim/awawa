@@ -1,10 +1,10 @@
 //! Servicio de Windows `Awawa` (acceso desatendido).
 //!
 //! Uso:
-//! - `awawa-service install [--relay <host:puerto> --relay-pin <relay-cert.der>]`: SCM, LocalSystem,
+//! - `awawa-service install [--relay <host:puerto> --relay-secret <archivo>]`: SCM, LocalSystem,
 //!   inicio automatico, privilegios minimos declarados, SID de servicio y DACL del servicio. Con
-//!   `--relay`/`--relay-pin` copia el certificado DER fijado del relay a
-//!   `%ProgramData%\Awawa\relay.pin` y escribe la direccion en `relay.addr` (DACL SY/BA).
+//!   `--relay`/`--relay-secret` copia el secreto DPAPI del relay a `%ProgramData%\Awawa\relay.secret`
+//!   y escribe la direccion en `relay.addr` (DACL SY/BA).
 //! - `awawa-service uninstall`.
 //! - Sin argumentos arranca como servicio (dispatcher del SCM).
 //!
@@ -544,7 +544,7 @@ mod imp {
         let relay_addr = std::net::ToSocketAddrs::to_socket_addrs(&settings.addr)
             .ok()?
             .next()?;
-        let pin = awawa_relay::RelayPin::from_cert_der(settings.pin_der);
+        let credential = settings.into_credential().ok()?;
         let agent_exe = std::env::current_exe()
             .ok()?
             .with_file_name("awawa-session-agent.exe");
@@ -575,7 +575,7 @@ mod imp {
                     return;
                 };
                 runtime.block_on(async move {
-                    let Ok(client) = awawa_relay::RelayClient::new(relay_addr, pin) else {
+                    let Ok(client) = awawa_relay::RelayClient::new(relay_addr, credential) else {
                         return;
                     };
                     service.run(&client).await;
@@ -775,32 +775,32 @@ mod imp {
         .map_err(|e| format!("{e}; este binario debe iniciarlo el SCM (use `install`)"))
     }
 
-    const USAGE: &str = "uso: awawa-service [install [--relay <host:puerto> --relay-pin <relay-cert.der>] | uninstall]";
+    const USAGE: &str =
+        "uso: awawa-service [install [--relay <host:puerto> --relay-secret <archivo>] | uninstall]";
 
-    /// `--relay` y `--relay-pin` van juntos o ninguno.
+    /// `--relay` y `--relay-secret` van juntos o ninguno.
     fn parse_relay_args(
         mut args: impl Iterator<Item = String>,
     ) -> Result<Option<RelaySettings>, String> {
-        let (mut addr, mut pin_file) = (None, None);
+        let (mut addr, mut secret_file) = (None, None);
         while let Some(arg) = args.next() {
             let value = args
                 .next()
                 .ok_or_else(|| format!("falta el valor de {arg}"))?;
             match arg.as_str() {
                 "--relay" => addr = Some(value),
-                "--relay-pin" => pin_file = Some(PathBuf::from(value)),
+                "--relay-secret" => secret_file = Some(PathBuf::from(value)),
                 _ => return Err(format!("opcion desconocida: {arg}")),
             }
         }
-        match (addr, pin_file) {
+        match (addr, secret_file) {
             (None, None) => Ok(None),
-            (Some(addr), Some(pin_file)) => {
-                awawa_service::relay_config::validate_addr(&addr)?;
-                let pin_der = std::fs::read(&pin_file)
-                    .map_err(|e| format!("no se pudo leer {}: {e}", pin_file.display()))?;
-                Ok(Some(RelaySettings { addr, pin_der }))
+            (Some(addr), Some(secret_file)) => {
+                let settings = RelaySettings::from_secret_file(addr, &secret_file)
+                    .map_err(|e| format!("no se pudo leer {}: {e}", secret_file.display()))?;
+                Ok(Some(settings))
             }
-            _ => Err("--relay y --relay-pin van juntos".to_string()),
+            _ => Err("--relay y --relay-secret van juntos".to_string()),
         }
     }
 

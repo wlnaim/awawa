@@ -71,7 +71,7 @@ pub fn check_key_acl(path: &Path) -> Result<(), String> {
         Err(format!(
             "{} tiene permisos inseguros (DACL {sddl}). Restrinjalos con el comando \
              `icacls \"{}\" {ICACLS_FIX_ARGS}` o borre relay-cert.der y relay-key.der \
-             para generar una identidad nueva (habra que redistribuir el pin)",
+             para generar una identidad nueva",
             path.display(),
             path.display()
         ))
@@ -86,7 +86,7 @@ pub fn check_key_acl(path: &Path) -> Result<(), String> {
             return Err(format!(
                 "{} no es un archivo regular (enlace simbolico u otro tipo): el relay no usa una \
                  clave asi. Reemplacelo por un archivo regular o borre relay-cert.der y \
-                 relay-key.der para generar una identidad nueva (habra que redistribuir el pin)",
+                 relay-key.der para generar una identidad nueva",
                 path.display()
             ));
         }
@@ -97,7 +97,7 @@ pub fn check_key_acl(path: &Path) -> Result<(), String> {
         Err(format!(
             "{} tiene permisos inseguros (modo {mode:03o}). Restrinjalos con el comando \
              `chmod 600 '{}'` o borre relay-cert.der y relay-key.der para generar una identidad \
-             nueva (habra que redistribuir el pin)",
+             nueva",
             path.display(),
             path.display()
         ))

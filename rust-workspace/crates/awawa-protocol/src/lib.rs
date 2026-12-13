@@ -25,10 +25,12 @@ pub mod geometry;
 pub mod handshake;
 pub mod input_safety;
 pub mod messages;
-pub mod relay_catalog;
+pub(crate) mod pake_core;
+pub mod relay_auth;
 pub mod secure_channel;
 pub mod unattended;
 pub mod unattended_channel;
+pub mod unattended_pake;
 pub mod video_channel;
 pub mod wire;
 
@@ -55,16 +57,22 @@ pub use handshake::{
 };
 pub use input_safety::ActiveInputTracker;
 pub use messages::{ButtonState, KeyState, MouseButton, RemoteInputCommand, ScopedCapabilities};
-pub use relay_catalog::{
-    CATALOG_HEADER, EMBEDDED_CATALOG_TEXT, RelayCatalog, RelayEntry, RoutedSessionId,
-    embedded_catalog, parse_routed_session_id,
+pub use pake_core::WireKdfParams;
+#[cfg(any(test, feature = "test-support"))]
+pub use relay_auth::RELAY_TEST_KDF;
+pub use relay_auth::{
+    RELAY_PRODUCTION_KDF, RELAY_TLS_EXPORTER_CONTEXT, RELAY_TLS_EXPORTER_LABEL,
+    RelayAuthChallengeReply, RelayAuthConfirm, RelayAuthError, RelayAuthHello, RelayAuthResult,
+    RelayServerAuth, RelayServerOutcome, RelayTerminalAuth, RelayTerminalAwaitingResult,
+    generate_nonce, generate_salt,
 };
 pub use secure_channel::{ChannelError, Direction, SecureChannel};
 pub use unattended::{
     AuthThrottle, KdfError, PRODUCTION_PBKDF2_ITERATIONS, PasswordKdf, PasswordVerifierRecord,
     ThrottleScope, UNATTENDED_PASSWORD_MAX_LEN, UNATTENDED_PASSWORD_MIN_LEN,
     UnattendedAuthenticator, UnattendedAuthorization, UnattendedCredentialState, UnattendedError,
-    UnattendedStatus, VERIFIER_DK_LEN, VERIFIER_RECORD_LEN, VERIFIER_SALT_LEN, VerifierStatus,
+    UnattendedStatus, VERIFIER_DK_LEN, VERIFIER_RECORD_LEN, VERIFIER_SALT_LEN, VerifierKdfParams,
+    VerifierStatus, validate_kdf_params, validate_password_policy,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use unattended_channel::run_in_memory_unattended;
@@ -73,6 +81,13 @@ pub use unattended_channel::{
     OperatorUnattendedSession, ServiceAuthOutcome, ServiceAwaitingPassword, ServiceHelloRejection,
     ServiceUnattendedSession, UNATTENDED_PROTOCOL_VERSION, UnattendedAuthReply,
     UnattendedChannelError, UnattendedHello, UnattendedHelloReply, UnattendedVerdict,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use unattended_pake::run_in_memory_unattended_v2;
+pub use unattended_pake::{
+    OperatorUnattendedV2AwaitingReply, OperatorUnattendedV2Handshake, PakeRejectReason,
+    PendingPakeAttempt, ServicePakeOutcome, UNATTENDED_PROTOCOL_VERSION_V2, UnattendedPakeConfirm,
+    UnattendedPakeReply,
 };
 pub use video_channel::{
     MAX_VIDEO_PAYLOAD_LEN, VIDEO_RECORD_COUNTER_LEN, VIDEO_RECORD_PREFIX_LEN,

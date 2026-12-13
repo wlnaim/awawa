@@ -32,10 +32,11 @@ pub const SLOT_TTL: Duration = Duration::from_secs(600);
 pub const MAX_VIDEO_STREAMS: u32 = 8;
 
 /// ALPN que identifica la version de la senalizacion del relay.
-pub const ALPN: &[u8] = b"support-relay/1";
+pub const ALPN: &[u8] = b"support-relay/2";
 
-/// Nombre de servidor que usan los clientes al conectar. Con la clave fijada no se valida contra
-/// DNS; solo debe ser un nombre sintacticamente valido para SNI.
+/// Nombre de servidor que usan los clientes al conectar. No se valida contra DNS; solo debe ser
+/// un nombre sintacticamente valido para SNI. La autenticidad del relay se demuestra mediante
+/// SPAKE2 ligado al exportador TLS 1.3.
 pub(crate) const SERVER_NAME: &str = "support-relay";
 
 /// Primera trama de un cliente en su stream.

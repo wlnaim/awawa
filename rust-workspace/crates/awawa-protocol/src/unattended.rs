@@ -138,6 +138,68 @@ impl VerifierKdfParams {
     }
 }
 
+/// Valida que los parámetros KDF estén dentro de los mínimos y topes de la política.
+/// Compartida por `PasswordVerifierRecord::from_bytes` y por el operador en desatendido v2.
+pub fn validate_kdf_params(params: VerifierKdfParams) -> Result<(), UnattendedError> {
+    match params {
+        VerifierKdfParams::Pbkdf2HmacSha256 { iterations } => {
+            if iterations < PRODUCTION_PBKDF2_ITERATIONS {
+                return Err(UnattendedError::InvalidRecord(
+                    "iteraciones por debajo de la politica",
+                ));
+            }
+            if iterations > PBKDF2_MAX_ITERATIONS {
+                return Err(UnattendedError::InvalidRecord(
+                    "iteraciones por encima del tope",
+                ));
+            }
+        }
+        VerifierKdfParams::Argon2id {
+            m_cost_kib,
+            t_cost,
+            p_cost,
+        } => {
+            if m_cost_kib < PRODUCTION_ARGON2ID_M_COST_KIB
+                || t_cost < PRODUCTION_ARGON2ID_T_COST
+                || p_cost < PRODUCTION_ARGON2ID_P_COST
+            {
+                return Err(UnattendedError::InvalidRecord(
+                    "parametros Argon2id por debajo de la politica",
+                ));
+            }
+            if m_cost_kib > ARGON2ID_MAX_M_COST_KIB
+                || t_cost > ARGON2ID_MAX_T_COST
+                || p_cost > ARGON2ID_MAX_P_COST
+            {
+                return Err(UnattendedError::InvalidRecord(
+                    "parametros Argon2id por encima del tope",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Valida la política de longitud de contraseñas persistentes (12 a 128 caracteres).
+pub fn validate_password_policy(password: &str) -> Result<(), UnattendedError> {
+    validate_new_password(password)
+}
+
+/// Instantánea interna del verificador fijada en el desafío v2 (no sale del crate).
+pub(crate) struct VerifierSnapshot {
+    pub(crate) params: VerifierKdfParams,
+    pub(crate) generation: u32,
+    pub(crate) salt: [u8; VERIFIER_SALT_LEN],
+    pub(crate) dk: [u8; VERIFIER_DK_LEN],
+}
+
+impl Drop for VerifierSnapshot {
+    fn drop(&mut self) {
+        wipe(&mut self.salt);
+        wipe(&mut self.dk);
+    }
+}
+
 /// Derivación de 32 bytes con el algoritmo y los parámetros del verificador.
 /// Un proveedor que no soporte el algoritmo pedido devuelve [`KdfError::InvalidParameters`].
 pub trait PasswordKdf {
@@ -340,17 +402,9 @@ impl PasswordVerifierRecord {
                 ));
             }
             let iterations = u32_at(8);
-            if iterations < PRODUCTION_PBKDF2_ITERATIONS {
-                return Err(UnattendedError::InvalidRecord(
-                    "iteraciones por debajo de la politica",
-                ));
-            }
-            if iterations > PBKDF2_MAX_ITERATIONS {
-                return Err(UnattendedError::InvalidRecord(
-                    "iteraciones por encima del tope",
-                ));
-            }
-            (VerifierKdfParams::Pbkdf2HmacSha256 { iterations }, 16)
+            let params = VerifierKdfParams::Pbkdf2HmacSha256 { iterations };
+            validate_kdf_params(params)?;
+            (params, 16)
         } else {
             if bytes[7] != ARGON2_VERSION_0X13 {
                 return Err(UnattendedError::InvalidRecord(
@@ -358,27 +412,12 @@ impl PasswordVerifierRecord {
                 ));
             }
             let (m_cost_kib, t_cost, p_cost) = (u32_at(8), u32_at(16), u32_at(20));
-            if m_cost_kib < PRODUCTION_ARGON2ID_M_COST_KIB
-                || t_cost < PRODUCTION_ARGON2ID_T_COST
-                || p_cost < PRODUCTION_ARGON2ID_P_COST
-            {
-                return Err(UnattendedError::InvalidRecord(
-                    "parametros Argon2id por debajo de la politica",
-                ));
-            }
-            if m_cost_kib > ARGON2ID_MAX_M_COST_KIB
-                || t_cost > ARGON2ID_MAX_T_COST
-                || p_cost > ARGON2ID_MAX_P_COST
-            {
-                return Err(UnattendedError::InvalidRecord(
-                    "parametros Argon2id por encima del tope",
-                ));
-            }
             let params = VerifierKdfParams::Argon2id {
                 m_cost_kib,
                 t_cost,
                 p_cost,
             };
+            validate_kdf_params(params)?;
             (params, 24)
         };
         let generation = u32_at(12);
@@ -451,6 +490,23 @@ impl PasswordVerifierRecord {
         wipe(&mut derived);
         result
     }
+
+    pub(crate) fn snapshot(&self) -> VerifierSnapshot {
+        VerifierSnapshot {
+            params: self.params,
+            generation: self.generation,
+            salt: self.salt,
+            dk: self.dk,
+        }
+    }
+
+    pub(crate) fn matches_snapshot(&self, snap: &VerifierSnapshot) -> bool {
+        self.status == VerifierStatus::Enabled
+            && self.generation == snap.generation
+            && self.params == snap.params
+            && constant_time_eq_slice(&self.salt, &snap.salt)
+            && constant_time_eq(&self.dk, &snap.dk)
+    }
 }
 
 impl fmt::Debug for PasswordVerifierRecord {
@@ -483,6 +539,13 @@ fn wipe(buf: &mut [u8]) {
 
 /// Comparación en tiempo constante de dos claves derivadas de 32 bytes.
 fn constant_time_eq(a: &[u8; VERIFIER_DK_LEN], b: &[u8; VERIFIER_DK_LEN]) -> bool {
+    constant_time_eq_slice(a, b)
+}
+
+fn constant_time_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
     let mut diff: u8 = 0;
     for (x, y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
@@ -812,6 +875,44 @@ impl UnattendedAuthenticator {
             source: source.to_owned(),
             authorized_at: now,
         })
+    }
+
+    pub(crate) fn enabled_snapshot(&self) -> Option<VerifierSnapshot> {
+        self.credentials
+            .enabled_record()
+            .map(PasswordVerifierRecord::snapshot)
+    }
+
+    pub(crate) fn matches_enabled_snapshot(&self, snap: &VerifierSnapshot) -> bool {
+        self.credentials
+            .enabled_record()
+            .is_some_and(|r| r.matches_snapshot(snap))
+    }
+
+    pub(crate) fn check_throttle(
+        &mut self,
+        source: &str,
+        now: Instant,
+    ) -> Result<(), UnattendedError> {
+        self.throttle.check(source, now)
+    }
+
+    pub(crate) fn record_pake_failure(&mut self, source: &str, now: Instant) {
+        self.throttle.record_failure(source, now);
+    }
+
+    pub(crate) fn record_pake_success(
+        &mut self,
+        source: &str,
+        generation: u32,
+        now: Instant,
+    ) -> UnattendedAuthorization {
+        self.throttle.record_success(source);
+        UnattendedAuthorization {
+            generation,
+            source: source.to_owned(),
+            authorized_at: now,
+        }
     }
 }
 

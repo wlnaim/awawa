@@ -27,12 +27,13 @@ use awawa_protocol::{
     MonitorDescriptor, OperatorConnectionRequest, RemoteInputCommand, VideoCodec,
     VideoPacketHeader, VirtualDesktopBounds,
 };
-use awawa_relay::RelayPin;
+use awawa_relay::RelayCredential;
+use awawa_service::kdf_argon2::ServiceKdf;
 use capture_win::{DecodeLimits, DecodedFrame, DirtyRect, MAX_FRAME_DIMENSION, TileDecoder};
 use zeroize::Zeroizing;
 
 use crate::form::{ConnectMode, ConnectionParams, format_fingerprint};
-use crate::net::{NetEvent, OperatorNet, OperatorNetConfig, VideoSink};
+use crate::net::{NetEvent, OperatorAuthMode, OperatorNet, OperatorNetConfig, VideoSink};
 use crate::transport::{FrameUpdate, OperatorTransport, TransportEvent};
 
 type FrameSlot = Arc<Mutex<Option<FrameUpdate>>>;
@@ -304,26 +305,23 @@ pub struct RelayTransport {
 }
 
 impl RelayTransport {
-    /// `host_key` es la clave fijada del servicio (`--host-key`); el modo desatendido la exige.
+    /// `host_key` es la clave fijada opcional (`--host-key`): si esta presente, el modo
+    /// desatendido usa v1; sin ella usa v2 (solo ID + contrasena).
     pub fn spawn(
         relay_addr: SocketAddr,
-        pin: RelayPin,
+        credential: RelayCredential,
         host_key: Option<VerifyingKey>,
         params: ConnectionParams,
         ctx: egui::Context,
     ) -> Self {
-        let host_key = match (params.mode, host_key) {
-            (ConnectMode::Unattended, None) => {
-                return Self {
-                    net: OperatorNet::failed(
-                        "Falta la clave del host (--host-key) para el modo desatendido."
-                            .to_string(),
-                    ),
-                    frames: FrameSlot::default(),
-                };
+        let mode = match (params.mode, host_key) {
+            (ConnectMode::OnDemand, _) => OperatorAuthMode::OnDemand,
+            (ConnectMode::Unattended, Some(host_key)) => {
+                OperatorAuthMode::UnattendedV1 { host_key }
             }
-            (ConnectMode::Unattended, key) => key,
-            (ConnectMode::OnDemand, _) => None,
+            (ConnectMode::Unattended, None) => OperatorAuthMode::UnattendedV2 {
+                kdf: Box::new(ServiceKdf),
+            },
         };
         let frames = FrameSlot::default();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
@@ -339,9 +337,9 @@ impl RelayTransport {
         let net = match Composer::new(frames.clone(), wake.clone()) {
             Ok(composer) => OperatorNet::start(OperatorNetConfig {
                 relay_addr,
-                pin,
+                credential,
                 request,
-                host_key,
+                mode,
                 password,
                 sink: Box::new(composer),
                 wake,

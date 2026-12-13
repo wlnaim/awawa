@@ -30,12 +30,12 @@ use crate::transport::{HostTransport, RelayStatus};
 use crate::win::{self, KillSwitchHotkey};
 use crate::window_registry::WindowRegistry;
 
-const MAIN_TITLE: &str = "Awawa - Este equipo";
-const MODAL_TITLE: &str = "Awawa - Solicitud de control";
-const BANNER_TITLE: &str = "Awawa - Control activo";
+pub(crate) const MAIN_TITLE: &str = "Awawa - Este equipo";
+pub(crate) const MODAL_TITLE: &str = "Awawa - Solicitud de control";
+pub(crate) const BANNER_TITLE: &str = "Awawa - Control activo";
 /// Cada cuanto se reafirman las ventanas del modal y del banner por encima de las demas.
-const RAISE_INTERVAL: Duration = Duration::from_millis(250);
-const MODAL_SIZE: [f32; 2] = [480.0, 400.0];
+pub(crate) const RAISE_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const MODAL_SIZE: [f32; 2] = [480.0, 400.0];
 
 /// Opciones de ventana principal para `eframe::run_native`.
 pub fn main_viewport() -> ViewportBuilder {
@@ -111,13 +111,11 @@ impl HostApp {
         // El atajo solo existe mientras hay una solicitud pendiente o una sesion activa.
         let needs_hotkey = self.controller.is_pending() || self.controller.is_active();
         if needs_hotkey && self.hotkey.is_none() {
-            // El atajo revoca en la compuerta desde su propio hilo: video y entrada se detienen
-            // sin esperar a la UI. Sin sesion activa (modal) no hace nada ahi.
-            let gate = self.gate.clone();
-            let on_press = Arc::new(move || {
-                gate.revoke(RevocationTrigger::Hotkey.reason(), Instant::now());
-            });
-            self.hotkey = Some(KillSwitchHotkey::arm(ctx.clone(), on_press));
+            let repaint = ctx.clone();
+            self.hotkey = Some(KillSwitchHotkey::arm(
+                Arc::new(move || repaint.request_repaint()),
+                kill_switch_on_press(&self.gate),
+            ));
         } else if !needs_hotkey {
             self.hotkey = None;
         }
@@ -465,14 +463,26 @@ impl eframe::App for HostApp {
         self.sync_windows();
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.controller.shutdown(Instant::now());
         self.registry.clear(&self.guard);
     }
 }
 
+/// Accion del atajo global en su propio hilo: revoca en la compuerta, de modo que video y entrada
+/// se detienen sin esperar a la UI. Sin sesion activa (modal) no hace nada ahi.
+pub(crate) fn kill_switch_on_press(gate: &SessionGate) -> Arc<dyn Fn() + Send + Sync> {
+    let gate = gate.clone();
+    Arc::new(move || {
+        gate.revoke(RevocationTrigger::Hotkey.reason(), Instant::now());
+    })
+}
+
 /// Pulsacion del atajo global: con sesion activa marca la revocacion; durante el modal rechaza.
-fn on_kill_switch_pressed(controller: &mut HostController, signals: &mut RevocationSignals) {
+pub(crate) fn on_kill_switch_pressed(
+    controller: &mut HostController,
+    signals: &mut RevocationSignals,
+) {
     if controller.is_active() {
         signals.hotkey_pressed = true;
     } else if controller.is_pending() {
@@ -481,7 +491,7 @@ fn on_kill_switch_pressed(controller: &mut HostController, signals: &mut Revocat
     }
 }
 
-fn relay_text(status: &RelayStatus, simulated: bool) -> String {
+pub(crate) fn relay_text(status: &RelayStatus, simulated: bool) -> String {
     let base = match status {
         RelayStatus::Disconnected => "Relay: sin conexión".to_string(),
         RelayStatus::Connecting => "Relay: conectando...".to_string(),
@@ -505,7 +515,7 @@ struct ModalContent<'a> {
     hotkey_text: &'a str,
 }
 
-fn capabilities_text(caps: ScopedCapabilities) -> String {
+pub(crate) fn capabilities_text(caps: ScopedCapabilities) -> String {
     let mut parts = Vec::new();
     if caps.view_desktop {
         parts.push("ver la pantalla");

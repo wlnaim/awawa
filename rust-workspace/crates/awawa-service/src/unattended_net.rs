@@ -46,9 +46,11 @@ use awawa_protocol::unattended::{
 };
 use awawa_protocol::unattended_channel::SigningKey;
 use awawa_protocol::{
-    ClientToHostMessage, HostToClientMessage, InputDesktopKind, MAX_CTRL_FRAME, SecureChannel,
-    ServiceAuthOutcome, ServiceAwaitingPassword, SessionId, UnattendedHello, UnattendedVerdict,
-    VideoSealer, decode_message, encode_message,
+    ClientToHostMessage, HostToClientMessage, InputDesktopKind, MAX_CTRL_FRAME, PakeRejectReason,
+    PendingPakeAttempt, SecureChannel, ServiceAuthOutcome, ServiceAwaitingPassword,
+    ServiceHelloRejection, ServicePakeOutcome, SessionId, UNATTENDED_PROTOCOL_VERSION,
+    UNATTENDED_PROTOCOL_VERSION_V2, UnattendedHello, UnattendedHelloReply, UnattendedPakeConfirm,
+    UnattendedPakeReply, UnattendedVerdict, VideoSealer, decode_message, encode_message,
 };
 use awawa_relay::{
     ClientError, RelayClient, RelayError, RelayedSender, RelayedStream, VideoStreams,
@@ -63,7 +65,10 @@ use crate::agent_pipe::{
 };
 use crate::dpapi_store::VerifierFileStore;
 use crate::session_tracker::{SessionTracker, TrackerStep};
-use crate::unattended_auth::{ServiceAuthError, authenticate_unattended, current_status};
+use crate::unattended_auth::{
+    ServiceAuthError, authenticate_unattended, begin_unattended_v2, current_status,
+    finish_unattended_v2,
+};
 use crate::winutil::unix_ms_now;
 
 /// Origen con el que se limita y audita cada intento (ver el comentario del modulo).
@@ -117,10 +122,26 @@ pub enum ServiceEvent {
     Stop,
 }
 
-/// Autenticador del servicio. Cada llamada a `authenticate` deja exactamente un registro de
-/// auditoria sin la contrasena.
+/// Autenticador del servicio. Cada llamada a `authenticate` o `finish_pake_v2` deja exactamente
+/// un registro de auditoria sin la contrasena.
 pub trait ServiceAuth: Send + 'static {
     fn authenticate(&mut self, operator: &str, source: &str, password: &str) -> UnattendedVerdict;
+    /// Fase 1 de desatendido v2 (desafio PAKE sin ejecutar KDF).
+    fn begin_pake_v2(
+        &mut self,
+        source: &str,
+        hello: &UnattendedHello,
+        expected_target_id: u32,
+        identity_seed: &[u8; 32],
+    ) -> Result<(PendingPakeAttempt, UnattendedHelloReply), ServiceHelloRejection>;
+    /// Fase 2 de desatendido v2 (revalidacion, verificacion y auditoria).
+    fn finish_pake_v2(
+        &mut self,
+        operator: &str,
+        source: &str,
+        pending: PendingPakeAttempt,
+        confirm: &UnattendedPakeConfirm,
+    ) -> ServicePakeOutcome;
     /// Estado vigente de la credencial (para la revalidacion).
     fn current_status(&mut self) -> UnattendedStatus;
 }
@@ -154,6 +175,54 @@ impl ServiceAuth for StoreAuth {
             Err(ServiceAuthError::Store(_) | ServiceAuthError::Audit(_)) => {
                 UnattendedVerdict::from_result(&Err(UnattendedError::UnattendedDisabled))
             }
+        }
+    }
+
+    fn begin_pake_v2(
+        &mut self,
+        source: &str,
+        hello: &UnattendedHello,
+        expected_target_id: u32,
+        identity_seed: &[u8; 32],
+    ) -> Result<(PendingPakeAttempt, UnattendedHelloReply), ServiceHelloRejection> {
+        begin_unattended_v2(
+            &self.store,
+            &mut self.authenticator,
+            source,
+            hello,
+            expected_target_id,
+            identity_seed,
+        )
+    }
+
+    fn finish_pake_v2(
+        &mut self,
+        operator: &str,
+        source: &str,
+        pending: PendingPakeAttempt,
+        confirm: &UnattendedPakeConfirm,
+    ) -> ServicePakeOutcome {
+        let mut sink = self.audit.lock().unwrap_or_else(|p| p.into_inner());
+        match finish_unattended_v2(
+            &self.store,
+            &mut self.authenticator,
+            &mut *sink,
+            operator,
+            source,
+            pending,
+            confirm,
+            Instant::now(),
+        ) {
+            Ok(outcome) => outcome,
+            // Almacen rechazado o auditoria imposible: rechazo generico (falla cerrado).
+            Err(
+                ServiceAuthError::Store(_) | ServiceAuthError::Audit(_) | ServiceAuthError::Auth(_),
+            ) => ServicePakeOutcome::Rejected {
+                reason: PakeRejectReason::Disabled,
+                reply: UnattendedPakeReply::Rejected {
+                    retry_after_secs: None,
+                },
+            },
         }
     }
 
@@ -422,7 +491,8 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
         }
     }
 
-    /// Atiende un operador emparejado: handshake, autenticacion y, si se concede, la sesion.
+    /// Atiende un operador emparejado: despacha por version de protocolo (`1` = v1 legado con clave
+    /// fijada, `2` = v2 SPAKE2 sobre `dk`, otro = `UnsupportedProtocolVersion { supported: 2 }`).
     pub async fn serve(&mut self, mut stream: RelayedStream) {
         let hello = match timeout(self.timings.hello, stream.recv_frame()).await {
             Ok(Ok(bytes)) => decode_message::<UnattendedHello>(&bytes).ok(),
@@ -432,6 +502,23 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
             stream.close();
             return;
         };
+        match hello.protocol_version {
+            UNATTENDED_PROTOCOL_VERSION => self.serve_v1(stream, hello).await,
+            UNATTENDED_PROTOCOL_VERSION_V2 => self.serve_v2(stream, hello).await,
+            _ => {
+                let reply = UnattendedHelloReply::UnsupportedProtocolVersion {
+                    supported: UNATTENDED_PROTOCOL_VERSION_V2,
+                };
+                if let Ok(bytes) = encode_message(&reply) {
+                    let _ = stream.send_frame(&bytes).await;
+                    stream.finish().await;
+                }
+                stream.close();
+            }
+        }
+    }
+
+    async fn serve_v1(&mut self, mut stream: RelayedStream, hello: UnattendedHello) {
         let awaiting =
             match ServiceAwaitingPassword::respond(&hello, self.target_id, &self.identity) {
                 Ok((awaiting, reply)) => {
@@ -530,6 +617,126 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
         let Some(pinned) = pinned else {
             stream.close();
             return;
+        };
+        self.run_session(
+            stream,
+            session.channel,
+            session.video,
+            session.generation,
+            pinned,
+        )
+        .await;
+    }
+
+    async fn serve_v2(&mut self, mut stream: RelayedStream, hello: UnattendedHello) {
+        let identity_seed = self.identity.to_bytes();
+        let begin_res = {
+            let mut auth = self.auth.lock().unwrap_or_else(|p| p.into_inner());
+            auth.begin_pake_v2(THROTTLE_SOURCE, &hello, self.target_id, &identity_seed)
+        };
+        let pending = match begin_res {
+            Ok((pending, reply)) => {
+                let sent = match encode_message(&reply) {
+                    Ok(bytes) => stream.send_frame(&bytes).await.is_ok(),
+                    Err(_) => false,
+                };
+                if !sent {
+                    stream.close();
+                    return;
+                }
+                pending
+            }
+            Err((_, reply)) => {
+                if let Some(reply) = reply
+                    && let Ok(bytes) = encode_message(&reply)
+                {
+                    let _ = stream.send_frame(&bytes).await;
+                    stream.finish().await;
+                }
+                stream.close();
+                return;
+            }
+        };
+
+        // Abandonar tras el vuelo 2 o enviar una trama malformada cierra sin contar intento.
+        let confirm = match timeout(self.timings.password, stream.recv_frame()).await {
+            Ok(Ok(bytes)) => decode_message::<UnattendedPakeConfirm>(&bytes).ok(),
+            _ => None,
+        };
+        let Some(confirm) = confirm else {
+            stream.close();
+            return;
+        };
+
+        let operator = sanitize_audit_text(pending.operator_display_name());
+        let console = self.platform.active_console_session();
+        let pinned_base = console.and_then(|session| {
+            self.platform
+                .session_user_sid(session)
+                .map(|user_sid| (session, user_sid))
+        });
+
+        // Sin sesion de usuario autorizable: rechazo generico auditado como AuthFailed, sin contar
+        // intento en el limitador.
+        let Some((windows_session, user_sid)) = pinned_base else {
+            let line = AuditRecord::new(unix_ms_now(), AuditEvent::AuthFailed, &operator)
+                .with_source(THROTTLE_SOURCE);
+            let _ = self
+                .audit
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .write_record(&line);
+            let reply = UnattendedPakeReply::Rejected {
+                retry_after_secs: None,
+            };
+            if let Ok(bytes) = encode_message(&reply) {
+                let _ = stream.send_frame(&bytes).await;
+                stream.finish().await;
+            }
+            stream.close();
+            return;
+        };
+
+        let auth = self.auth.clone();
+        let op = operator.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            auth.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_pake_v2(&op, THROTTLE_SOURCE, pending, &confirm)
+        })
+        .await;
+
+        let session = match outcome {
+            Ok(ServicePakeOutcome::Granted { session, reply, .. }) => {
+                let Ok(bytes) = encode_message(&reply) else {
+                    stream.close();
+                    return;
+                };
+                if stream.send_frame(&bytes).await.is_err() {
+                    stream.close();
+                    return;
+                }
+                session
+            }
+            Ok(ServicePakeOutcome::Rejected { reply, .. }) => {
+                if let Ok(bytes) = encode_message(&reply) {
+                    let _ = stream.send_frame(&bytes).await;
+                    stream.finish().await;
+                }
+                stream.close();
+                return;
+            }
+            Err(_) => {
+                stream.close();
+                return;
+            }
+        };
+
+        let pinned = Pinned {
+            windows_session,
+            user_sid,
+            operator,
+            fingerprint: session.fingerprint,
         };
         self.run_session(
             stream,

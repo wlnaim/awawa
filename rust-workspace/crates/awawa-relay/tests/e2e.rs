@@ -22,38 +22,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use awawa_protocol::unattended::{
+    KdfError, PasswordKdf, UnattendedAuthenticator, VerifierKdfParams,
+};
 use awawa_protocol::unattended_channel::{SigningKey, VerifyingKey};
 use awawa_protocol::{
     ApprovedActiveSession, ButtonState, ClientToHostMessage, ConsentError, DesktopSessionMonitor,
     HostToClientMessage, InputDesktopKind, KeyState, MonitorDescriptor, MouseButton,
     OperatorConnectionRequest, RemoteInputCommand, ScopedCapabilities, ServiceAuthOutcome,
-    ServiceAwaitingPassword, SessionId, SessionRevocation, UnattendedHello, UnattendedVerdict,
-    VideoCodec, VideoPacketHeader, WaitingForRequest, decode_message, encode_message,
+    ServiceAwaitingPassword, ServicePakeOutcome, SessionId, SessionRevocation, UnattendedHello,
+    UnattendedPakeConfirm, UnattendedVerdict, VideoCodec, VideoPacketHeader, WaitingForRequest,
+    decode_message, encode_message,
 };
-use awawa_relay::{RelayClient, RelayConfig, RelayIdentity, RelayPin, RelayServer};
+use awawa_relay::{
+    RelayAuthVerifier, RelayClient, RelayConfig, RelayCredential, RelayIdentity, RelayServer,
+};
 use tokio::runtime::Runtime;
 
 use gate::{InputSink, SessionGate};
 use host_net::{
     HostNet, HostNetConfig, NetEvent as HostEvent, SourceError, SourcePacket, VideoSource,
 };
-use operator_net::{NetEvent as OpEvent, OperatorNet, OperatorNetConfig, VideoSink};
+use operator_net::{
+    NetEvent as OpEvent, OperatorAuthMode, OperatorNet, OperatorNetConfig, VideoSink,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
+const E2E_RELAY_PW: &str = "Clave-Relay-E2E-Segura-2026!";
 
 struct Relay {
     runtime: Runtime,
     addr: SocketAddr,
-    pin: RelayPin,
+    cred: RelayCredential,
 }
 
 fn start_relay() -> Relay {
     let runtime = Runtime::new().unwrap();
     let identity = RelayIdentity::generate().unwrap();
+    let verifier = RelayAuthVerifier::from_password_for_tests(E2E_RELAY_PW).unwrap();
     let server = runtime.block_on(async {
         RelayServer::bind(
             "127.0.0.1:0".parse().unwrap(),
             &identity,
+            verifier,
             RelayConfig::default(),
         )
         .unwrap()
@@ -63,7 +74,7 @@ fn start_relay() -> Relay {
     Relay {
         runtime,
         addr,
-        pin: identity.pin(),
+        cred: RelayCredential::for_tests(E2E_RELAY_PW),
     }
 }
 
@@ -237,7 +248,7 @@ fn start_host(relay: &Relay) -> Host {
     let source_topology = topology.clone();
     let net = HostNet::start(HostNetConfig {
         relay_addr: relay.addr,
-        pin: relay.pin.clone(),
+        credential: relay.cred.clone(),
         gate: gate.clone(),
         video: Arc::new(move || {
             Ok(Box::new(SimSource {
@@ -271,17 +282,31 @@ fn start_operator_with(
     password: &str,
     host_key: Option<VerifyingKey>,
 ) -> (OperatorNet, SharedLog) {
+    let mode = match host_key {
+        Some(host_key) => OperatorAuthMode::UnattendedV1 { host_key },
+        None => OperatorAuthMode::OnDemand,
+    };
+    start_operator_mode(relay, relay.cred.clone(), id, password, mode)
+}
+
+fn start_operator_mode(
+    relay: &Relay,
+    credential: RelayCredential,
+    id: SessionId,
+    password: &str,
+    mode: OperatorAuthMode,
+) -> (OperatorNet, SharedLog) {
     let log = SharedLog::default();
     let net = OperatorNet::start(OperatorNetConfig {
         relay_addr: relay.addr,
-        pin: relay.pin.clone(),
+        credential,
         request: OperatorConnectionRequest {
             target_session_id: id,
             operator_display_name: "Operador E2E".to_string(),
             operator_ed25519_fingerprint: [7; 8],
             requested_capabilities: ScopedCapabilities::FULL_DESKTOP_AND_PERIPHERALS,
         },
-        host_key,
+        mode,
         password: Box::new(Box::new(password.to_string())),
         sink: Box::new(SimSink(log.clone())),
         wake: Arc::new(|| {}),
@@ -608,7 +633,7 @@ fn an_id_taken_in_the_relay_is_reported_to_the_ui() {
     let id = waiting.session_id();
     // Otro registro ocupa el ID antes que el host.
     let squatter = relay.runtime.block_on(async {
-        let client = RelayClient::new(relay.addr, relay.pin.clone()).unwrap();
+        let client = RelayClient::new(relay.addr, relay.cred.clone()).unwrap();
         let registration = client.register_host(id).await.unwrap();
         (client, registration)
     });
@@ -826,11 +851,11 @@ fn start_fake_service(
 ) -> (SharedServiceLog, SessionId) {
     let id = SessionId::parse(UNATTENDED_ID).unwrap();
     let log = SharedServiceLog::default();
-    let (addr, pin) = (relay.addr, relay.pin.clone());
+    let (addr, cred) = (relay.addr, relay.cred.clone());
     let task_log = log.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     relay.runtime.spawn(async move {
-        let client = RelayClient::new(addr, pin).unwrap();
+        let client = RelayClient::new(addr, cred).unwrap();
         let registration = client.register_host(id).await.unwrap();
         ready_tx.send(()).unwrap();
         let mut stream = registration.wait_for_operator().await.unwrap();
@@ -1073,4 +1098,265 @@ fn unattended_pinned_key_mismatch_aborts_before_sending_the_password() {
     assert!(service.password_seen.is_none());
     assert_eq!(service.frames_sent, 0);
     assert!(op_log.lock().unwrap().packets.is_empty());
+}
+
+// ------------------------------------------------------------------ desatendido v2 y credencial del relay
+
+struct E2eFakeKdf;
+impl PasswordKdf for E2eFakeKdf {
+    fn derive(
+        &self,
+        pw: &[u8],
+        salt: &[u8; 16],
+        _params: VerifierKdfParams,
+        out: &mut [u8; 32],
+    ) -> Result<(), KdfError> {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = pw[i % pw.len()] ^ salt[i % 16];
+        }
+        Ok(())
+    }
+}
+
+fn start_fake_v2_service(
+    relay: &Relay,
+    password: &str,
+    rounds: usize,
+) -> (SharedServiceLog, SessionId) {
+    let id = SessionId::parse(UNATTENDED_ID).unwrap();
+    let log = SharedServiceLog::default();
+    let (addr, cred) = (relay.addr, relay.cred.clone());
+    let task_log = log.clone();
+    let pw = password.to_string();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    relay.runtime.spawn(async move {
+        let client = RelayClient::new(addr, cred).unwrap();
+        let mut auth = UnattendedAuthenticator::default();
+        auth.credentials_mut().configure(&pw, &E2eFakeKdf).unwrap();
+        let seed = [0x55u8; 32];
+        for round in 0..rounds {
+            let registration = client.register_host(id).await.unwrap();
+            if round == 0 {
+                ready_tx.send(()).unwrap();
+            }
+            let mut stream = registration.wait_for_operator().await.unwrap();
+            let hello: UnattendedHello =
+                decode_message(&stream.recv_frame().await.unwrap()).unwrap();
+            let (pending, reply) = auth
+                .begin_pake_v2("relay", &hello, id.raw_u32(), &seed)
+                .map_err(|(e, _)| e)
+                .unwrap();
+            stream
+                .send_frame(&encode_message(&reply).unwrap())
+                .await
+                .unwrap();
+            let Ok(confirm_bytes) = stream.recv_frame().await else {
+                continue;
+            };
+            let confirm: UnattendedPakeConfirm = decode_message(&confirm_bytes).unwrap();
+            match auth.finish_pake_v2(pending, &confirm, Instant::now()) {
+                ServicePakeOutcome::Rejected { reply, .. } => {
+                    stream
+                        .send_frame(&encode_message(&reply).unwrap())
+                        .await
+                        .unwrap();
+                    stream.finish().await;
+                }
+                ServicePakeOutcome::Granted {
+                    mut session, reply, ..
+                } => {
+                    task_log.lock().unwrap().fingerprint = Some(session.fingerprint);
+                    stream
+                        .send_frame(&encode_message(&reply).unwrap())
+                        .await
+                        .unwrap();
+                    let topo = encode_message(&HostToClientMessage::DisplayTopologyChanged {
+                        monitors: vec![monitor()],
+                    })
+                    .unwrap();
+                    stream
+                        .send_frame(&session.channel.seal(&topo).unwrap())
+                        .await
+                        .unwrap();
+                    let mut vs = session.video.open_stream().unwrap();
+                    let payload = b"key-64x32-unattended-v2";
+                    let header = VideoPacketHeader {
+                        frame_seq: 1,
+                        capture_ts_us: 1,
+                        monitor_index: 0,
+                        codec: VideoCodec::ZstdDirtyTiles,
+                        is_keyframe: true,
+                        payload_len: payload.len() as u32,
+                    };
+                    let mut out = stream.video_streams().open().await.unwrap();
+                    out.write_all(&vs.preamble()).await.unwrap();
+                    out.write_all(&vs.seal(&header, payload).unwrap())
+                        .await
+                        .unwrap();
+                    out.finish().await;
+                    while let Ok(rec) = stream.recv_frame().await {
+                        if let Ok(plain) = session.channel.open(&rec)
+                            && let Ok(msg) = decode_message::<ClientToHostMessage>(&plain)
+                        {
+                            task_log.lock().unwrap().control.push(msg);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    ready_rx
+        .recv_timeout(WAIT)
+        .expect("el servicio v2 no se registro");
+    (log, id)
+}
+
+#[test]
+fn unattended_v2_session_delivers_video_and_input_without_host_key() {
+    let relay = start_relay();
+    let (service, id) = start_fake_v2_service(&relay, UNATTENDED_PASSWORD, 1);
+    let (op, op_log) = start_operator_mode(
+        &relay,
+        relay.cred.clone(),
+        id,
+        UNATTENDED_PASSWORD,
+        OperatorAuthMode::UnattendedV2 {
+            kdf: Box::new(E2eFakeKdf),
+        },
+    );
+
+    let OpEvent::UnattendedGranted { fingerprint } =
+        wait_op(&op, |e| matches!(e, OpEvent::UnattendedGranted { .. }))
+    else {
+        unreachable!()
+    };
+    wait_until(
+        || service.lock().unwrap().fingerprint == Some(fingerprint),
+        "huella v2 igual en ambos extremos",
+    );
+    let OpEvent::Approved { monitors } = wait_op(&op, |e| matches!(e, OpEvent::Approved { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(monitors, vec![monitor()]);
+    wait_until(
+        || !op_log.lock().unwrap().packets.is_empty(),
+        "fotograma v2",
+    );
+    assert_eq!(
+        op_log.lock().unwrap().packets[0].1,
+        b"key-64x32-unattended-v2"
+    );
+}
+
+#[test]
+fn unattended_v2_wrong_password_and_retry_after_and_v1_service_rejection() {
+    let relay = start_relay();
+    let (_service, id) = start_fake_v2_service(&relay, UNATTENDED_PASSWORD, 4);
+
+    // 3 fallos -> rechazo genérico; 4.º -> retry_after.
+    for attempt in 0..4 {
+        let (op, _) = start_operator_mode(
+            &relay,
+            relay.cred.clone(),
+            id,
+            "Contrasena-Incorrecta-V2!",
+            OperatorAuthMode::UnattendedV2 {
+                kdf: Box::new(E2eFakeKdf),
+            },
+        );
+        let reason = disconnected_reason(&op);
+        assert!(reason.contains("Autenticación rechazada"), "{reason}");
+        if attempt < 3 {
+            assert!(!reason.contains("reintente"), "{reason}");
+        } else {
+            assert!(reason.contains("reintente"), "{reason}");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Operador v2 (sin --host-key) contra un servicio solo v1 recibe mensaje claro de actualización.
+    let relay_v1 = start_relay();
+    let id_v1 = SessionId::parse(UNATTENDED_ID).unwrap();
+    let (addr, cred) = (relay_v1.addr, relay_v1.cred.clone());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    relay_v1.runtime.spawn(async move {
+        let client = RelayClient::new(addr, cred).unwrap();
+        let reg = client.register_host(id_v1).await.unwrap();
+        ready_tx.send(()).unwrap();
+        let mut stream = reg.wait_for_operator().await.unwrap();
+        let hello: UnattendedHello = decode_message(&stream.recv_frame().await.unwrap()).unwrap();
+        let (_, reply) =
+            ServiceAwaitingPassword::respond(&hello, id_v1.raw_u32(), &service_identity())
+                .unwrap_err();
+        let reply = reply.expect("servicio v1 responde UnsupportedProtocolVersion");
+        stream
+            .send_frame(&encode_message(&reply).unwrap())
+            .await
+            .unwrap();
+        stream.finish().await;
+    });
+    ready_rx.recv_timeout(WAIT).unwrap();
+
+    let (op_v2, _) = start_operator_mode(
+        &relay_v1,
+        relay_v1.cred.clone(),
+        id_v1,
+        UNATTENDED_PASSWORD,
+        OperatorAuthMode::UnattendedV2 {
+            kdf: Box::new(E2eFakeKdf),
+        },
+    );
+    let reason = disconnected_reason(&op_v2);
+    assert!(
+        reason.contains("version anterior") && reason.contains("actualizarse"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn wrong_relay_credential_is_rejected_on_host_and_operator() {
+    let relay = start_relay();
+    let bad_cred = RelayCredential::for_tests("Clave-Relay-Equivocada-2026!");
+
+    // Operador con contraseña de relay incorrecta recibe mensaje claro.
+    let (op, _) = start_operator_mode(
+        &relay,
+        bad_cred.clone(),
+        SessionId::parse(UNATTENDED_ID).unwrap(),
+        UNATTENDED_PASSWORD,
+        OperatorAuthMode::OnDemand,
+    );
+    let reason = disconnected_reason(&op);
+    assert!(
+        reason.contains("Contrasena del relay incorrecta"),
+        "{reason}"
+    );
+
+    // Host con contraseña de relay incorrecta emite NetEvent::Unreachable.
+    let log = SharedLog::default();
+    let gate = SessionGate::new(Box::new(SimInput(log.clone())));
+    let net = HostNet::start(HostNetConfig {
+        relay_addr: relay.addr,
+        credential: bad_cred,
+        gate,
+        video: Arc::new(|| Err("no video".to_string())),
+        keyboard_blocked: Arc::new(|| false),
+        wake: Arc::new(|| {}),
+    })
+    .unwrap();
+    net.set_session_id(SessionId::parse("654-321-987").unwrap());
+    let deadline = Instant::now() + WAIT;
+    let mut saw_unreachable = false;
+    while Instant::now() < deadline {
+        if matches!(net.poll_event(), Some(HostEvent::Unreachable)) {
+            saw_unreachable = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_unreachable,
+        "el host debe emitir Unreachable con credencial de relay erronea"
+    );
 }

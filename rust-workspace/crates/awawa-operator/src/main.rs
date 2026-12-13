@@ -3,16 +3,14 @@
 //! Uso:
 //!
 //! ```text
-//! awawa-operator --relay <host:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]
+//! awawa-operator --relay <host:puerto> --relay-secret <archivo> [--host-key <archivo>]
 //! ```
 //!
 //! - `--relay`: direccion del relay (por ejemplo `relay.example.org:4433` o `127.0.0.1:4433`).
-//! - `--relay-pin`: archivo con el certificado DER del relay (`relay-cert.der`, el que genera
-//!   `awawa-relay` en su carpeta). Solo se acepta ese certificado exacto.
-//! - `--host-key` (opcional): clave publica Ed25519 del servicio del equipo desatendido, exportada por
-//!   `awawa-admin status`: un archivo de exactamente 32 bytes crudos. Habilita el modo "Equipo
-//!   desatendido" del formulario, que solo se conecta si el equipo prueba esa clave (no hay TOFU) y
-//!   muestra su huella (8 primeros bytes de SHA-256, `xxxx-xxxx-xxxx-xxxx`) para compararla.
+//! - `--relay-secret`: archivo con la contrasena del relay cifrada con DPAPI por maquina
+//!   (`relay.secret`).
+//! - `--host-key` (opcional, legado v1): clave publica Ed25519 del servicio del equipo desatendido
+//!   (32 bytes crudos). Si se omite, el modo desatendido usa el protocolo v2 (solo ID + contrasena).
 //!
 //! El ID y la contrasena se escriben en el formulario; la contrasena solo entra al handshake
 //! SPAKE2 y nunca viaja ni llega al relay.
@@ -27,6 +25,7 @@ mod net;
 mod relay_transport;
 mod session;
 mod splash;
+mod stations;
 // Transporte simulado: ya no es modo de producto; se conserva con sus pruebas.
 #[cfg(test)]
 #[allow(dead_code)]
@@ -40,24 +39,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use awawa_protocol::unattended_channel::VerifyingKey;
-use awawa_relay::RelayPin;
+use awawa_relay::{RelayCredential, read_secret_file};
 
 use relay_transport::RelayTransport;
 use transport::{OperatorTransport, TransportFactory};
 
 const USAGE: &str =
-    "Uso: awawa-operator --relay <host:puerto> --relay-pin <relay-cert.der> [--host-key <archivo>]";
+    "Uso: awawa-operator --relay <host:puerto> --relay-secret <archivo> [--host-key <archivo>]";
 
 /// Argumentos de linea de comandos ya separados (sin resolver ni leer archivos).
 #[derive(Debug, PartialEq, Eq)]
 struct RelayArgs {
     relay: String,
-    pin_file: PathBuf,
+    secret_file: PathBuf,
     host_key_file: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<RelayArgs, String> {
-    let (mut relay, mut pin_file, mut host_key_file) = (None, None, None);
+    let (mut relay, mut secret_file, mut host_key_file) = (None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -65,34 +64,31 @@ fn parse_args(args: &[String]) -> Result<RelayArgs, String> {
             .ok_or_else(|| format!("Falta el valor de {flag}"))?;
         match flag.as_str() {
             "--relay" => relay = Some(value.clone()),
-            "--relay-pin" => pin_file = Some(PathBuf::from(value)),
+            "--relay-secret" => secret_file = Some(PathBuf::from(value)),
             "--host-key" => host_key_file = Some(PathBuf::from(value)),
             other => return Err(format!("Argumento desconocido: {other}")),
         }
     }
-    match (relay, pin_file) {
-        (Some(relay), Some(pin_file)) => Ok(RelayArgs {
+    match (relay, secret_file) {
+        (Some(relay), Some(secret_file)) => Ok(RelayArgs {
             relay,
-            pin_file,
+            secret_file,
             host_key_file,
         }),
-        _ => Err("Faltan --relay y --relay-pin".to_string()),
+        _ => Err("Faltan --relay y --relay-secret".to_string()),
     }
 }
 
-fn resolve(args: &RelayArgs) -> Result<(SocketAddr, RelayPin), String> {
+fn resolve(args: &RelayArgs) -> Result<(SocketAddr, RelayCredential), String> {
     let addr = args
         .relay
         .to_socket_addrs()
         .map_err(|e| format!("Direccion del relay invalida ({}): {e}", args.relay))?
         .next()
         .ok_or_else(|| format!("Direccion del relay sin resolver: {}", args.relay))?;
-    let der = std::fs::read(&args.pin_file)
-        .map_err(|e| format!("No se pudo leer {}: {e}", args.pin_file.display()))?;
-    if der.is_empty() {
-        return Err(format!("{} esta vacio", args.pin_file.display()));
-    }
-    Ok((addr, RelayPin::from_cert_der(der)))
+    let credential = read_secret_file(&args.secret_file)
+        .map_err(|e| format!("No se pudo leer {}: {e}", args.secret_file.display()))?;
+    Ok((addr, credential))
 }
 
 /// Lee y valida la clave publica del servicio (`--host-key`).
@@ -116,11 +112,11 @@ const GUI_PANIC_TEXT: &str = "Error interno del agente de soporte.\n\nDicte a so
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let loaded = parse_args(&args).and_then(|a| {
-        let (addr, pin) = resolve(&a)?;
+        let (addr, credential) = resolve(&a)?;
         let host_key = a.host_key_file.as_deref().map(load_host_key).transpose()?;
-        Ok((addr, pin, host_key))
+        Ok((addr, credential, host_key))
     });
-    let (relay_addr, pin, host_key) = match loaded {
+    let (relay_addr, credential, host_key) = match loaded {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
@@ -135,7 +131,7 @@ fn main() -> ExitCode {
         trail_dir: None,
     });
     awawa_diag::stage(awawa_diag::Stage::GuiInit);
-    match std::panic::catch_unwind(move || run_ui(relay_addr, pin, host_key)) {
+    match std::panic::catch_unwind(move || run_ui(relay_addr, credential, host_key)) {
         Ok(Ok(())) => {
             awawa_diag::finish();
             ExitCode::SUCCESS
@@ -156,7 +152,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_ui(relay_addr: SocketAddr, pin: RelayPin, host_key: Option<VerifyingKey>) -> eframe::Result {
+fn run_ui(
+    relay_addr: SocketAddr,
+    credential: RelayCredential,
+    host_key: Option<VerifyingKey>,
+) -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         // Ctrl+C/V/X, Ctrl+Insert, Shift+Insert y Shift+Supr deben llegar al visor como teclas
@@ -177,15 +177,18 @@ fn run_ui(relay_addr: SocketAddr, pin: RelayPin, host_key: Option<VerifyingKey>)
             let factory: TransportFactory = Box::new(move |params, ctx| {
                 Box::new(RelayTransport::spawn(
                     relay_addr,
-                    pin.clone(),
+                    credential.clone(),
                     host_key,
                     params,
                     ctx,
                 )) as Box<dyn OperatorTransport>
             });
-            let app = app::OperatorApp::new(cc.egui_ctx.clone(), factory)
+            let mut app = app::OperatorApp::new(cc.egui_ctx.clone(), factory)
                 .with_host_key_fingerprint(fingerprint)
                 .with_splash();
+            if let Some(path) = stations::StationBook::default_path() {
+                app = app.with_station_book_path(path);
+            }
             // La ventana y el motor grafico ya existen; todavia no hay ninguna sesion.
             awawa_diag::stage(awawa_diag::Stage::UiReady);
             awawa_diag::recapture_modules();
@@ -210,17 +213,17 @@ mod tests {
     }
 
     #[test]
-    fn relay_and_pin_are_required() {
+    fn relay_and_secret_are_required() {
         assert_eq!(
             parse_args(&args(&[
-                "--relay-pin",
-                "c.der",
+                "--relay-secret",
+                "relay.secret",
                 "--relay",
                 "127.0.0.1:4433"
             ])),
             Ok(RelayArgs {
                 relay: "127.0.0.1:4433".into(),
-                pin_file: PathBuf::from("c.der"),
+                secret_file: PathBuf::from("relay.secret"),
                 host_key_file: None,
             })
         );
@@ -235,8 +238,8 @@ mod tests {
             "127.0.0.1:4433",
             "--host-key",
             "svc.key",
-            "--relay-pin",
-            "c.der",
+            "--relay-secret",
+            "relay.secret",
         ]))
         .unwrap();
         assert_eq!(parsed.host_key_file, Some(PathBuf::from("svc.key")));
@@ -244,13 +247,13 @@ mod tests {
             parse_args(&args(&[
                 "--relay",
                 "127.0.0.1:4433",
-                "--relay-pin",
-                "c.der",
+                "--relay-secret",
+                "relay.secret",
                 "--host-key"
             ]))
             .is_err()
         );
-        // `--host-key` solo no basta: siguen siendo obligatorios --relay y --relay-pin.
+        // `--host-key` solo no basta: siguen siendo obligatorios --relay y --relay-secret.
         assert!(parse_args(&args(&["--host-key", "svc.key"])).is_err());
     }
 
@@ -299,16 +302,16 @@ mod tests {
     }
 
     #[test]
-    fn unreadable_pin_file_and_bad_address_are_reported() {
+    fn unreadable_secret_file_and_bad_address_are_reported() {
         let missing = RelayArgs {
             relay: "127.0.0.1:4433".into(),
-            pin_file: PathBuf::from("no-existe-relay-cert.der"),
+            secret_file: PathBuf::from("no-existe-relay.secret"),
             host_key_file: None,
         };
         assert!(resolve(&missing).unwrap_err().contains("No se pudo leer"));
         let bad = RelayArgs {
             relay: "sin-puerto".into(),
-            pin_file: PathBuf::from("x"),
+            secret_file: PathBuf::from("x"),
             host_key_file: None,
         };
         assert!(resolve(&bad).is_err());

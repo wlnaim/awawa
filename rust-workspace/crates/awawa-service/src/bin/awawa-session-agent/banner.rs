@@ -23,7 +23,7 @@ use crate::win::{self, KillSwitchHotkey};
 use crate::window_registry::WindowRegistry;
 
 pub const BANNER_TITLE: &str = "Awawa - sesion desatendida";
-const RAISE_INTERVAL: Duration = Duration::from_millis(250);
+pub(crate) const RAISE_INTERVAL: Duration = Duration::from_millis(250);
 /// Entrada de 128x128 del icono `awawa-hacker.ico`.
 const ICON_PNG: &[u8] = include_bytes!("../../../../../assets/awawa-icon-128.png");
 
@@ -76,8 +76,9 @@ impl BannerApp {
         });
         let on_press = kill.clone();
         // El atajo corre en su hilo y revoca sin esperar a la UI.
+        let repaint = ctx.clone();
         let hotkey = KillSwitchHotkey::arm(
-            ctx.clone(),
+            Arc::new(move || repaint.request_repaint()),
             Arc::new(move || on_press.trigger(LocalStop::KillSwitch)),
         );
         if !hotkey.is_armed() {
@@ -181,7 +182,7 @@ impl eframe::App for BannerApp {
         ctx.request_repaint_after(RAISE_INTERVAL);
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // La ventana se cerro por fuera (cierre de sesion de Windows): se revoca.
         self.kill.trigger(LocalStop::KillSwitch);
         self.registry.clear(&self.guard);
@@ -190,7 +191,7 @@ impl eframe::App for BannerApp {
 
 /// Condicion de la senal al agente: un cuadro ya presentado (eframe muestra la ventana despues
 /// del primero), ventana visible y atajo global armado.
-fn ready_to_signal(frames: u32, visible: bool, hotkey_armed: bool) -> bool {
+pub(crate) fn ready_to_signal(frames: u32, visible: bool, hotkey_armed: bool) -> bool {
     frames >= 2 && visible && hotkey_armed
 }
 

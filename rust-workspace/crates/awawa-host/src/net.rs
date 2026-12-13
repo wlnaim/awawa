@@ -33,7 +33,8 @@ use awawa_protocol::{
     VirtualDesktopBounds, WaitingForRequest, WireError, decode_message, encode_message,
 };
 use awawa_relay::{
-    ClientError, RelayClient, RelayError, RelayPin, RelayedSender, RelayedStream, VideoStreams,
+    ClientError, RelayClient, RelayCredential, RelayError, RelayedSender, RelayedStream,
+    VideoStreams,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -154,7 +155,7 @@ pub type VideoSourceFactory = Arc<dyn Fn() -> Result<Box<dyn VideoSource>, Strin
 /// Configuracion de la red del host.
 pub struct HostNetConfig {
     pub relay_addr: SocketAddr,
-    pub pin: RelayPin,
+    pub credential: RelayCredential,
     pub gate: SessionGate,
     pub video: VideoSourceFactory,
     /// `true` si una ventana protegida del host tiene el foco: el teclado remoto se descarta.
@@ -203,8 +204,8 @@ impl HostNet {
             keyboard_blocked: config.keyboard_blocked,
             wake: config.wake,
         };
-        let (addr, pin) = (config.relay_addr, config.pin);
-        runtime.spawn(async move { registration_loop(addr, pin, id_rx, shared).await });
+        let (addr, credential) = (config.relay_addr, config.credential);
+        runtime.spawn(async move { registration_loop(addr, credential, id_rx, shared).await });
         Ok(Self {
             events,
             session_id,
@@ -239,11 +240,11 @@ impl Drop for HostNet {
 
 async fn registration_loop(
     addr: SocketAddr,
-    pin: RelayPin,
+    credential: RelayCredential,
     mut id_rx: watch::Receiver<Option<SessionId>>,
     shared: Shared,
 ) {
-    let client = match RelayClient::new(addr, pin) {
+    let client = match RelayClient::new(addr, credential) {
         Ok(client) => client,
         Err(_) => {
             shared.emit(NetEvent::Unreachable);

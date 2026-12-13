@@ -2,13 +2,17 @@
 #
 # Instalacion (ver docs/relay-publico.md):
 #   sudo install -m 0755 awawa-relay /usr/local/bin/awawa-relay
+#   sudo mkdir -p -m 0700 /etc/awawa-relay
+#   # Generar el verificador de contrasena (12-128 caracteres, solo root 0600):
+#   sudo /usr/local/bin/awawa-relay set-password --auth-file /etc/awawa-relay/relay-auth.bin
 #   sudo install -m 0644 awawa-relay.service /etc/systemd/system/awawa-relay.service
 #   sudo systemctl daemon-reload && sudo systemctl enable --now awawa-relay
 #
-# La identidad (relay-cert.der y relay-key.der) vive en el StateDirectory. Con DynamicUser=yes systemd
-# lo crea en /var/lib/private/awawa-relay (carpeta de root, 0700) y lo enlaza como /var/lib/awawa-relay.
-# Si el relay encuentra relay-key.der con permisos de grupo/otros se niega a arrancar (falla cerrado):
-# el reinicio esta acotado por StartLimitIntervalSec/StartLimitBurst para no ciclar.
+# La identidad TLS (relay-cert.der y relay-key.der) vive en el StateDirectory. Con DynamicUser=yes
+# systemd lo crea en /var/lib/private/awawa-relay (carpeta de root, 0700) y lo enlaza como
+# /var/lib/awawa-relay. El verificador de contrasena se entrega al servicio via LoadCredential=
+# (requiere systemd >= 250; para systemd < 250 ver el bloque alternativo con User=awawa-relay en
+# docs/relay-publico.md). Si falta el verificador o los permisos son amplios, el relay falla cerrado.
 
 [Unit]
 Description=Awawa relay publico (QUIC, UDP 4433)
@@ -22,8 +26,9 @@ Type=simple
 DynamicUser=yes
 StateDirectory=awawa-relay
 StateDirectoryMode=0700
+LoadCredential=relay-auth:/etc/awawa-relay/relay-auth.bin
 UMask=0077
-ExecStart=/usr/local/bin/awawa-relay --dir /var/lib/awawa-relay
+ExecStart=/usr/local/bin/awawa-relay --dir /var/lib/awawa-relay --auth-file %d/relay-auth
 # El binario solo atiende Ctrl+C (SIGINT) para cerrar de forma ordenada; systemd manda SIGTERM por defecto.
 KillSignal=SIGINT
 Restart=on-failure

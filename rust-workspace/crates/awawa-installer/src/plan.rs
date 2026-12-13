@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::cmdline::{CommandSpec, check_relay_addr, host_args, operator_args, path_arg, quote};
-use crate::connection::{ConnectionInfo, validate_pin};
+use crate::connection::ConnectionInfo;
 use crate::paths::Layout;
 
 pub const SERVICE_NAME: &str = "Awawa";
@@ -34,8 +34,10 @@ pub const RELAY_CERT_TIMEOUT_SECS: u64 = 30;
 
 pub const RELAY_EXE: &str = "awawa-relay.exe";
 pub const HOST_EXES: [&str; 2] = ["awawa-host.exe", RELAY_EXE];
-/// Pin del relay publico dentro de `conexion\` (nombre propio: `relay-cert.der` es el del operador).
-pub const EXTERNAL_PIN_FILE: &str = "host-relay-cert.der";
+/// Archivos obsoletos retirados al reinstalar (version anterior basada en pin).
+const OBSOLETE_HOST_PIN_FILE: &str = "host-relay-cert.der";
+const OBSOLETE_OPERATOR_PIN_FILE: &str = "relay-cert.der";
+const OBSOLETE_SERVICE_PIN_FILE: &str = "relay.pin";
 pub const SERVICE_EXES: [&str; 3] = [
     "awawa-service.exe",
     "awawa-session-agent.exe",
@@ -52,13 +54,13 @@ pub struct HostOptions {
     pub unattended: bool,
     /// Acceso directo en la carpeta Inicio comun (al iniciar sesion).
     pub autostart: bool,
-    /// Direccion del relay que vera el otro equipo (`ip:4433`), para el archivo de conexion. Con
-    /// `external_relay_pin` es ademas la del relay publico al que se conectan host y servicio.
+    /// Direccion del relay (`ip:puerto`). Con `local_relay == false` es la del servidor de relay
+    /// externo; con `local_relay == true` es la direccion de este equipo para compartir (o `.rrs`).
     pub public_relay: String,
-    /// `None`: relay local en este equipo. `Some(DER de relay-cert.der)`: relay publico externo; no se
-    /// instala relay local y se retira el de una instalacion previa.
-    pub external_relay_pin: Option<Vec<u8>>,
-    /// Destino del archivo de conexion (`None` si se usa un relay del catalogo sin exportar `.rrs`).
+    /// `true`: instala relay local en este equipo; `false`: usa servidor de relay externo y retira
+    /// el relay local de una instalacion previa.
+    pub local_relay: bool,
+    /// Destino del archivo de conexion opcional (`.rrs`). Nunca obligatorio.
     pub connection_file: Option<PathBuf>,
 }
 
@@ -107,11 +109,21 @@ pub enum Action {
     CreateRelayDataDir(PathBuf),
     /// Subcarpeta de la instalacion (`conexion\`) con `INSTALL_DIR_SDDL`.
     CreateDir(PathBuf),
-    /// Material publico (XML de la tarea, pin, clave del host).
+    /// Material publico (XML de la tarea, clave del host).
     WriteFile {
         path: PathBuf,
         bytes: Vec<u8>,
         label: &'static str,
+    },
+    /// Escribe la contrasena del relay (desde `Secrets`) cifrada con DPAPI por maquina.
+    WriteRelaySecret {
+        path: PathBuf,
+        label: &'static str,
+    },
+    /// Escribe el verificador Argon2id del relay local (`relay-auth.bin`) con DACL protegida y
+    /// solo lectura para LOCAL SERVICE.
+    WriteRelayAuthVerifier {
+        path: PathBuf,
     },
     RemoveFile(PathBuf),
     RemoveDir(PathBuf),
@@ -131,11 +143,10 @@ pub enum Action {
     ConfigurePassword,
     /// Lee el ID y la clave publica del servicio.
     ReadServiceIdentity,
-    /// Escribe el archivo de conexion con el pin leido de `pin` y, si existe, la identidad del host.
+    /// Escribe el archivo de conexion `.rrs` v2 (sin pin ni contrasenas).
     WriteConnectionFile {
         path: PathBuf,
         relay: String,
-        pin: PathBuf,
     },
 }
 
@@ -196,6 +207,16 @@ impl fmt::Display for Action {
                 bytes.len(),
                 crate::payload::sha256_hex(bytes)
             ),
+            Self::WriteRelaySecret { path, label } => write!(
+                f,
+                "Escribir {label} {} (DPAPI por maquina)  [contrasena: no se muestra]",
+                path.display()
+            ),
+            Self::WriteRelayAuthVerifier { path } => write!(
+                f,
+                "Escribir verificador del relay local {} (DACL protegida + lectura LOCAL SERVICE)  [contrasena: no se muestra]",
+                path.display()
+            ),
             Self::RemoveFile(p) => write!(f, "Borrar {} (si existe)", p.display()),
             Self::RemoveDir(p) => write!(
                 f,
@@ -230,11 +251,10 @@ impl fmt::Display for Action {
             Self::ReadServiceIdentity => {
                 write!(f, "Leer ID y clave publica del servicio (service.identity)")
             }
-            Self::WriteConnectionFile { path, relay, pin } => write!(
+            Self::WriteConnectionFile { path, relay } => write!(
                 f,
-                "Escribir archivo de conexion {} (relay={relay}, pin de {}, identidad del host si hay desatendido)",
-                path.display(),
-                pin.display()
+                "Escribir archivo de conexion {} (relay={relay}, identidad del host si hay desatendido)",
+                path.display()
             ),
         }
     }
@@ -363,42 +383,35 @@ fn delete_firewall_rule(layout: &Layout, allow_fail: bool) -> Action {
     )
 }
 
-/// Rol Host: awawa-host + relay local (tarea al inicio como LOCAL SERVICE) + firewall + accesos
-/// directos y, con `unattended`, el servicio con su contrasena. Termina con el archivo de conexion.
-/// Con `external_relay_pin` no instala relay local: host y servicio salen hacia el relay publico con
-/// el pin guardado en `conexion\`, y se retira el relay local de una instalacion previa (despues de
-/// validar la carpeta, para que un fallo temprano no deje el equipo sin relay).
+/// Rol Host: awawa-host + secreto del relay en `conexion\host-relay.secret` + (opcional) relay
+/// local con `relay-auth.bin` + accesos directos + (opcional) servicio desatendido + `.rrs` opcional.
 pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, String> {
     check_relay_addr(&opts.public_relay)?;
     if let Some(conn_file) = &opts.connection_file {
         path_arg(conn_file)?;
     }
-    let external = opts.external_relay_pin.as_deref();
-    if let Some(der) = external {
-        validate_pin(der)?;
-    }
     let relay_exe = layout.exe(RELAY_EXE);
     let conn_dir = layout.operator_conn_dir();
-    // Direccion y pin que usan los accesos directos y el servicio.
-    let (relay_addr, pin) = match external {
-        Some(_) => (opts.public_relay.as_str(), conn_dir.join(EXTERNAL_PIN_FILE)),
-        None => (LOCAL_RELAY, layout.relay_cert()),
+    let secret_path = layout.host_relay_secret();
+    let relay_addr = if opts.local_relay {
+        LOCAL_RELAY
+    } else {
+        opts.public_relay.as_str()
     };
     let host_exe = layout.exe("awawa-host.exe");
     // Dentro de la carpeta de instalacion ya validada (solo Administradores escriben), no en %TEMP%.
     let task_xml = layout.install_dir.join("relay-task.xml");
 
     let mut plan = Vec::new();
-    // Reinstalar/reconfigurar: liberar los binarios en uso antes de reemplazarlos. Con relay publico
-    // el relay local se detiene mas abajo, despues de validar.
-    if external.is_none() {
+    // Reinstalar/reconfigurar: liberar los binarios en uso antes de reemplazarlos.
+    if opts.local_relay {
         plan.push(stop_relay(layout));
     }
     plan.push(Action::RemoveService(layout.exe("awawa-service.exe")));
     plan.push(Action::CreateInstallDir(layout.install_dir.clone()));
     let mut exes: Vec<&'static str> = HOST_EXES
         .into_iter()
-        .filter(|name| external.is_none() || *name != RELAY_EXE)
+        .filter(|name| opts.local_relay || *name != RELAY_EXE)
         .collect();
     if opts.unattended {
         exes.extend(SERVICE_EXES);
@@ -414,29 +427,34 @@ pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, Str
             plan.push(Action::RemoveFile(layout.exe(name)));
         }
     }
+    plan.push(Action::CreateDir(conn_dir.clone()));
+    plan.push(Action::WriteRelaySecret {
+        path: secret_path.clone(),
+        label: "secreto del relay del host",
+    });
+    // Retirar archivos obsoletos de instalaciones anteriores basadas en pin.
+    plan.push(Action::RemoveFile(conn_dir.join(OBSOLETE_HOST_PIN_FILE)));
+    plan.push(Action::RemoveFile(
+        layout.service_data_dir.join(OBSOLETE_SERVICE_PIN_FILE),
+    ));
+
     let mut validate = vec![layout.install_dir.clone()];
     validate.extend(exes.iter().map(|n| layout.exe(n)));
-    if let Some(der) = external {
-        // Como el rol operador: la carpeta se valida, no el archivo del pin.
-        plan.push(Action::CreateDir(conn_dir.clone()));
-        plan.push(Action::WriteFile {
-            path: pin.clone(),
-            bytes: der.to_vec(),
-            label: "pin del relay publico",
-        });
-        validate.push(conn_dir);
-    }
+    validate.push(conn_dir);
     plan.push(Action::ValidateProgramFiles(validate));
 
-    if external.is_some() {
+    if !opts.local_relay {
         // Retirar el relay local de una instalacion previa; no se toca %ProgramData%\Awawa-Relay.
         plan.push(stop_relay(layout));
         plan.push(delete_relay_task(layout));
         plan.push(delete_firewall_rule(layout, true));
         plan.push(Action::RemoveFile(relay_exe));
     } else {
-        // Relay local.
+        // Relay local: crear carpeta y escribir relay-auth.bin con DACL protegida ANTES de arrancar.
         plan.push(Action::CreateRelayDataDir(layout.relay_data_dir.clone()));
+        plan.push(Action::WriteRelayAuthVerifier {
+            path: layout.relay_auth_file(),
+        });
         plan.push(Action::WriteFile {
             path: task_xml.clone(),
             bytes: utf16_with_bom(&relay_task_xml(layout)?),
@@ -488,18 +506,19 @@ pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, Str
             &["/Run", "/TN", RELAY_TASK],
             false,
         ));
+        // Senal de arranque del relay local: el relay valida relay-auth.bin antes de crear relay-cert.der.
         plan.push(Action::WaitForFile {
-            path: pin.clone(),
+            path: layout.relay_cert(),
             timeout_secs: RELAY_CERT_TIMEOUT_SECS,
         });
     }
 
-    // Accesos directos de awawa-host contra el relay (local o publico).
+    // Accesos directos de awawa-host contra el relay (local o externo).
     let shortcut = |dir: &PathBuf| -> Result<Shortcut, String> {
         Ok(Shortcut {
             link: layout.shortcut(dir, HOST_SHORTCUT),
             target: host_exe.clone(),
-            args: host_args(relay_addr, &pin)?,
+            args: host_args(relay_addr, &secret_path)?,
             workdir: layout.install_dir.clone(),
             description: "Recibir soporte remoto en este equipo".into(),
         })
@@ -523,8 +542,8 @@ pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, Str
                     "install",
                     "--relay",
                     relay_addr,
-                    "--relay-pin",
-                    &path_arg(&pin)?,
+                    "--relay-secret",
+                    &path_arg(&secret_path)?,
                 ],
             ),
             allow_fail: false,
@@ -539,19 +558,18 @@ pub fn host_plan(layout: &Layout, opts: &HostOptions) -> Result<Vec<Action>, Str
         plan.push(Action::WriteConnectionFile {
             path: conn_file.clone(),
             relay: opts.public_relay.clone(),
-            pin,
         });
     }
     Ok(plan)
 }
 
-/// Rol Agente de soporte: awawa-operator + pin y clave del host importados + accesos directos.
+/// Rol Agente de soporte: awawa-operator + secreto DPAPI del relay + clave del host opcional + accesos directos.
 pub fn operator_plan(layout: &Layout, opts: &OperatorOptions) -> Result<Vec<Action>, String> {
     let conn = &opts.connection;
     conn.validate()?;
     let exe = layout.exe(OPERATOR_EXE);
     let dir = layout.operator_conn_dir();
-    let pin = dir.join("relay-cert.der");
+    let secret = layout.operator_relay_secret();
     let key = dir.join("host-key.bin");
     let mut plan = vec![
         Action::CreateInstallDir(layout.install_dir.clone()),
@@ -560,11 +578,11 @@ pub fn operator_plan(layout: &Layout, opts: &OperatorOptions) -> Result<Vec<Acti
             dest: exe.clone(),
         },
         Action::CreateDir(dir.clone()),
-        Action::WriteFile {
-            path: pin.clone(),
-            bytes: conn.relay_pin.clone(),
-            label: "pin del relay",
+        Action::WriteRelaySecret {
+            path: secret.clone(),
+            label: "secreto del relay",
         },
+        Action::RemoveFile(dir.join(OBSOLETE_OPERATOR_PIN_FILE)),
     ];
     match &conn.host {
         Some(host) => plan.push(Action::WriteFile {
@@ -581,7 +599,7 @@ pub fn operator_plan(layout: &Layout, opts: &OperatorOptions) -> Result<Vec<Acti
     ]));
     let args = operator_args(
         &conn.relay_addr,
-        &pin,
+        &secret,
         conn.host.as_ref().map(|_| key.as_path()),
     )?;
     for link_dir in [&layout.start_menu_dir, &layout.public_desktop] {
@@ -656,14 +674,14 @@ pub fn public_relay_addr(host: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::connection::HostIdentity;
-    use crate::connection::tests::{sample_key, sample_pin};
+    use crate::connection::tests::sample_key;
 
     fn host_opts(unattended: bool, autostart: bool) -> HostOptions {
         HostOptions {
             unattended,
             autostart,
             public_relay: "192.168.1.20:4433".into(),
-            external_relay_pin: None,
+            local_relay: true,
             connection_file: Some(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into()),
         }
     }
@@ -671,7 +689,7 @@ mod tests {
     fn external_opts(unattended: bool, autostart: bool) -> HostOptions {
         HostOptions {
             public_relay: "203.0.113.10:4433".into(),
-            external_relay_pin: Some(sample_pin()),
+            local_relay: false,
             ..host_opts(unattended, autostart)
         }
     }
@@ -740,7 +758,7 @@ mod tests {
         for exe in SERVICE_EXES {
             assert!(text.contains(&format!("Extraer {exe}")), "{exe}");
         }
-        assert!(text.contains(r#"awawa-service.exe" install --relay 127.0.0.1:4433 --relay-pin C:\ProgramData\Awawa-Relay\relay-cert.der"#));
+        assert!(text.contains(r#"awawa-service.exe" install --relay 127.0.0.1:4433 --relay-secret "C:\Program Files\Awawa\conexion\host-relay.secret""#));
         let pos = |a: &Action| plan.iter().position(|x| x == a).unwrap();
         assert!(pos(&Action::StartService) < pos(&Action::ConfigurePassword));
         assert!(pos(&Action::ConfigurePassword) < pos(&Action::RestartService));
@@ -759,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn accesos_directos_del_host_usan_el_relay_local_y_el_pin() {
+    fn accesos_directos_del_host_usan_el_relay_local_y_el_secreto() {
         let layout = Layout::for_tests();
         let plan = host_plan(&layout, &host_opts(false, false)).unwrap();
         let shortcuts: Vec<&Shortcut> = plan
@@ -774,7 +792,7 @@ mod tests {
             assert_eq!(s.target, layout.exe("awawa-host.exe"));
             assert_eq!(
                 s.args,
-                r"--relay 127.0.0.1:4433 --relay-pin C:\ProgramData\Awawa-Relay\relay-cert.der"
+                r#"--relay 127.0.0.1:4433 --relay-secret "C:\Program Files\Awawa\conexion\host-relay.secret""#
             );
         }
     }
@@ -812,10 +830,10 @@ mod tests {
         let layout = Layout::for_tests();
         let plan = host_plan(&layout, &external_opts(false, false)).unwrap();
         let text = rendered(&plan);
-        let pin = layout.operator_conn_dir().join(EXTERNAL_PIN_FILE);
+        let secret = layout.host_relay_secret();
         assert_eq!(
-            pin,
-            std::path::Path::new(r"C:\Program Files\Awawa\conexion\host-relay-cert.der")
+            secret,
+            std::path::Path::new(r"C:\Program Files\Awawa\conexion\host-relay.secret")
         );
         // Sin relay local: ni se extrae, ni tarea, ni firewall nuevo, ni carpeta de datos ni espera.
         assert!(text.contains("Extraer awawa-host.exe"));
@@ -831,12 +849,12 @@ mod tests {
             Action::CreateRelayDataDir(_) | Action::WaitForFile { .. }
         )));
         assert!(!plan.contains(&Action::RemoveDir(layout.relay_data_dir.clone())));
-        // El pin se escribe en conexion\ y se validan las carpetas, no el archivo del pin.
+        // El secreto se escribe en conexion\ y se validan las carpetas.
         let conn = layout.operator_conn_dir();
         let create = position(&plan, |a| *a == Action::CreateDir(conn.clone()));
         let write = position(
             &plan,
-            |a| matches!(a, Action::WriteFile { path, bytes, .. } if *path == pin && *bytes == sample_pin()),
+            |a| matches!(a, Action::WriteRelaySecret { path, .. } if *path == secret),
         );
         let validate = position(&plan, |a| matches!(a, Action::ValidateProgramFiles(_)));
         assert!(create < write && write < validate);
@@ -887,9 +905,8 @@ mod tests {
         assert!(validate < end && end < delete && delete < firewall && firewall < remove);
         assert!(text.contains(r#"schtasks.exe" /Delete /TN Awawa\Relay /F"#));
         assert!(text.contains("delete rule name=Awawa-Relay-UDP-4433"));
-        // Un fallo temprano no detiene el relay local: nada lo detiene antes de validar.
         assert!(end > validate);
-        // Accesos directos con el relay publico y el pin de conexion\.
+        // Accesos directos con el relay publico y el secreto DPAPI.
         let shortcuts: Vec<&Shortcut> = plan
             .iter()
             .filter_map(|a| match a {
@@ -901,13 +918,12 @@ mod tests {
         for s in shortcuts {
             assert_eq!(
                 s.args,
-                r#"--relay 203.0.113.10:4433 --relay-pin "C:\Program Files\Awawa\conexion\host-relay-cert.der""#
+                r#"--relay 203.0.113.10:4433 --relay-secret "C:\Program Files\Awawa\conexion\host-relay.secret""#
             );
         }
         assert!(matches!(
             plan.last(),
-            Some(Action::WriteConnectionFile { relay, pin: p, .. })
-                if relay == "203.0.113.10:4433" && *p == pin
+            Some(Action::WriteConnectionFile { relay, .. }) if relay == "203.0.113.10:4433"
         ));
     }
 
@@ -920,7 +936,7 @@ mod tests {
             assert!(text.contains(&format!("Extraer {exe}")), "{exe}");
         }
         assert!(!text.contains("Extraer awawa-relay.exe"));
-        assert!(text.contains(r#"awawa-service.exe" install --relay 203.0.113.10:4433 --relay-pin "C:\Program Files\Awawa\conexion\host-relay-cert.der""#));
+        assert!(text.contains(r#"awawa-service.exe" install --relay 203.0.113.10:4433 --relay-secret "C:\Program Files\Awawa\conexion\host-relay.secret""#));
         let Some(Action::ValidateProgramFiles(paths)) = plan
             .iter()
             .find(|a| matches!(a, Action::ValidateProgramFiles(_)))
@@ -930,7 +946,6 @@ mod tests {
         assert!(paths.contains(&layout.exe("awawa-service.exe")));
         assert!(paths.contains(&layout.operator_conn_dir()));
         assert!(!paths.contains(&layout.exe("awawa-relay.exe")));
-        // La retirada del relay local va antes de instalar el servicio y de crear accesos directos.
         let remove = position(&plan, |a| {
             *a == Action::RemoveFile(layout.exe("awawa-relay.exe"))
         });
@@ -958,13 +973,8 @@ mod tests {
     }
 
     #[test]
-    fn host_externo_rechaza_pin_o_direccion_invalidos() {
+    fn host_externo_rechaza_direccion_invalida() {
         let layout = Layout::for_tests();
-        for bad in [vec![], vec![0x31, 0x03, 1, 2, 3], vec![0x30, 0x05, 1]] {
-            let mut opts = external_opts(false, false);
-            opts.external_relay_pin = Some(bad);
-            assert!(host_plan(&layout, &opts).is_err());
-        }
         let mut opts = external_opts(false, false);
         opts.public_relay = "203.0.113.10:4433 & calc".into();
         assert!(host_plan(&layout, &opts).is_err());
@@ -988,7 +998,6 @@ mod tests {
         let layout = Layout::for_tests();
         let mut connection = ConnectionInfo {
             relay_addr: "192.168.1.20:4433".into(),
-            relay_pin: sample_pin(),
             host: Some(HostIdentity {
                 id: Some(123_456_789),
                 key: sample_key(),
@@ -1005,7 +1014,7 @@ mod tests {
         assert!(text.contains("Extraer awawa-operator.exe"));
         assert!(text.contains(r"Escribir clave publica del host C:\Program Files\Awawa\conexion\host-key.bin (32 bytes"));
         assert!(text.contains(
-            r"Escribir pin del relay C:\Program Files\Awawa\conexion\relay-cert.der (203 bytes"
+            r"Escribir secreto del relay C:\Program Files\Awawa\conexion\relay.secret (DPAPI por maquina)"
         ));
         let args: Vec<&str> = plan
             .iter()
@@ -1015,7 +1024,7 @@ mod tests {
             })
             .collect();
         assert_eq!(args.len(), 2);
-        assert!(args.iter().all(|a| *a == "--relay 192.168.1.20:4433 --relay-pin \"C:\\Program Files\\Awawa\\conexion\\relay-cert.der\" --host-key \"C:\\Program Files\\Awawa\\conexion\\host-key.bin\""));
+        assert!(args.iter().all(|a| *a == "--relay 192.168.1.20:4433 --relay-secret \"C:\\Program Files\\Awawa\\conexion\\relay.secret\" --host-key \"C:\\Program Files\\Awawa\\conexion\\host-key.bin\""));
 
         connection.host = None;
         let plan = operator_plan(
@@ -1029,7 +1038,7 @@ mod tests {
         assert!(!text.contains("--host-key"));
         assert!(text.contains(r"Borrar C:\Program Files\Awawa\conexion\host-key.bin"));
 
-        connection.relay_pin = vec![];
+        connection.relay_addr = "malo sin puerto".into();
         assert!(operator_plan(&layout, &OperatorOptions { connection }).is_err());
     }
 

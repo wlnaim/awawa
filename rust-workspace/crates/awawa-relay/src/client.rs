@@ -5,7 +5,8 @@
 //!
 //! Ambos terminan en un `RelayedStream`: un canal de tramas (`awawa_protocol::framing`) opaco para
 //! el relay, sobre el que corre el handshake de `awawa_protocol::handshake` y despues los
-//! registros de `SecureChannel`. El cliente solo acepta el certificado fijado (`RelayPin`).
+//! registros de `SecureChannel`. El cliente autentica al relay con `RelayCredential` (SPAKE2
+//! ligado al material exportado de TLS 1.3 sobre `support-relay/2`).
 //!
 //! Video: sobre la misma conexion emparejada, `RelayedStream::video_streams` da un `VideoStreams`
 //! (clonable, usable desde cualquier tarea) para abrir streams unidireccionales (`open`, el host) y
@@ -24,12 +25,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use awawa_protocol::SessionId;
+use awawa_protocol::{
+    RELAY_TLS_EXPORTER_CONTEXT, RELAY_TLS_EXPORTER_LABEL, RelayAuthChallengeReply, RelayAuthError,
+    RelayAuthResult, RelayTerminalAuth, SessionId, WireKdfParams,
+};
 use quinn::crypto::rustls::QuicClientConfig;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
+use zeroize::Zeroizing;
 
-use crate::identity::{PinnedCertVerifier, RelayPin};
+use crate::auth::{RelayCredential, derive_relay_dk};
+use crate::identity::NoPinCertVerifier;
 use crate::protocol::{
     ALPN, ClientRequest, MAX_VIDEO_STREAMS, RelayError, RelayResponse, SERVER_NAME, StreamError,
     read_exact, read_frame, read_message, write_frame, write_message,
@@ -41,12 +48,25 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
 
+/// Tope local para `retry_after_secs` reportado por el relay.
+const MAX_LOCAL_RETRY_AFTER_SECS: u32 = 300;
+
 #[derive(Debug)]
 pub enum ClientError {
     /// No se pudo preparar el cliente (socket o TLS).
     Setup(String),
-    /// Fallo al establecer la conexion QUIC (incluye certificado distinto del fijado).
+    /// Fallo al establecer la conexion QUIC.
     Connect(String),
+    /// El relay habla una version anterior del protocolo (`support-relay/1`).
+    UnsupportedRelayVersion,
+    /// El relay rechazo la contrasena de acceso.
+    AuthRejected,
+    /// El relay no demostro conocer la contrasena (posible suplantacion o intermediario).
+    RelayUnverified,
+    /// El relay limito los intentos de autenticacion.
+    AuthRateLimited { retry_after_secs: u32 },
+    /// Error en el protocolo o perfil KDF de autenticacion del relay.
+    AuthProtocol(String),
     /// El relay respondio con un error de senalizacion.
     Relay(RelayError),
     /// Fallo de transporte o de tramas.
@@ -62,6 +82,20 @@ impl fmt::Display for ClientError {
         match self {
             Self::Setup(e) => write!(f, "no se pudo preparar el cliente del relay: {e}"),
             Self::Connect(e) => write!(f, "no se pudo conectar con el relay: {e}"),
+            Self::UnsupportedRelayVersion => {
+                f.write_str("el servidor relay usa una version anterior no compatible")
+            }
+            Self::AuthRejected => f.write_str("contrasena del relay incorrecta"),
+            Self::RelayUnverified => {
+                f.write_str("el servidor relay no demostro conocer la contrasena")
+            }
+            Self::AuthRateLimited { retry_after_secs } => {
+                write!(
+                    f,
+                    "demasiados intentos contra el relay; reintente en {retry_after_secs} s"
+                )
+            }
+            Self::AuthProtocol(e) => write!(f, "error de autenticacion con el relay: {e}"),
             Self::Relay(e) => write!(f, "el relay rechazo la peticion: {e}"),
             Self::Stream(e) => write!(f, "{e}"),
             Self::Timeout => f.write_str("el relay no respondio a tiempo"),
@@ -78,24 +112,37 @@ impl From<StreamError> for ClientError {
     }
 }
 
-/// Cliente de un relay concreto, con su certificado fijado.
+struct CachedDk {
+    kdf: WireKdfParams,
+    salt: [u8; 16],
+    dk: Zeroizing<[u8; 32]>,
+}
+
+/// Cliente de un relay concreto autenticado mutuamente con la contrasena del relay.
 pub struct RelayClient {
     endpoint: Endpoint,
     relay_addr: SocketAddr,
+    credential: RelayCredential,
+    /// Ultima clave derivada confirmada asociada al `salt`, y serializacion de Argon2id (una
+    /// derivacion a la vez por cliente, fuera del hilo de red).
+    dk_cache: Arc<Mutex<Option<CachedDk>>>,
 }
 
 impl RelayClient {
-    /// Prepara un cliente para el relay en `relay_addr`; solo aceptara el certificado de `pin`.
-    pub fn new(relay_addr: SocketAddr, pin: RelayPin) -> Result<Self, ClientError> {
+    /// Prepara un cliente para el relay en `relay_addr` usando `credential`.
+    pub fn new(relay_addr: SocketAddr, credential: RelayCredential) -> Result<Self, ClientError> {
         let setup = |e: &dyn fmt::Display| ClientError::Setup(e.to_string());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|e| setup(&e))?
             .dangerous()
-            .with_custom_certificate_verifier(PinnedCertVerifier::new(pin))
+            .with_custom_certificate_verifier(NoPinCertVerifier::new())
             .with_no_client_auth();
         tls.alpn_protocols = vec![ALPN.to_vec()];
+        // Desactivar 0-RTT y reanudacion de sesiones TLS explicitamente.
+        tls.enable_early_data = false;
+        tls.resumption = rustls::client::Resumption::disabled();
         let quic = QuicClientConfig::try_from(tls).map_err(|e| setup(&e))?;
         let mut config = ClientConfig::new(Arc::new(quic));
         let mut transport = TransportConfig::default();
@@ -115,6 +162,8 @@ impl RelayClient {
         Ok(Self {
             endpoint,
             relay_addr,
+            credential,
+            dk_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -178,11 +227,118 @@ impl RelayClient {
         let conn = timeout(RESPONSE_TIMEOUT, connecting)
             .await
             .map_err(|_| ClientError::Timeout)?
-            .map_err(|e| ClientError::Connect(e.to_string()))?;
-        let (mut send, recv) = conn
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("no application protocol")
+                    || text.contains("NoApplicationProtocol")
+                    || text.contains("code 120")
+                {
+                    ClientError::UnsupportedRelayVersion
+                } else {
+                    ClientError::Connect(text)
+                }
+            })?;
+        let mut exporter = [0u8; 32];
+        conn.export_keying_material(
+            &mut exporter,
+            RELAY_TLS_EXPORTER_LABEL,
+            RELAY_TLS_EXPORTER_CONTEXT,
+        )
+        .map_err(|e| ClientError::AuthProtocol(format!("exportador TLS: {e:?}")))?;
+
+        let (mut send, mut recv) = conn
             .open_bi()
             .await
             .map_err(|e| ClientError::Connect(e.to_string()))?;
+
+        // Vuelo 1: RelayAuthHello (no revela ID ni rol).
+        #[cfg(any(test, feature = "test-support"))]
+        let (term_auth, hello) =
+            RelayTerminalAuth::start_with_expected_kdf(exporter, self.credential.expected_kdf())
+                .map_err(|e| ClientError::AuthProtocol(e.to_string()))?;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let (term_auth, hello) = RelayTerminalAuth::start(exporter)
+            .map_err(|e| ClientError::AuthProtocol(e.to_string()))?;
+
+        write_message(&mut send, &hello).await?;
+
+        // Vuelo 2: RelayAuthChallengeReply.
+        let challenge = timeout(
+            RESPONSE_TIMEOUT,
+            read_message::<RelayAuthChallengeReply>(&mut recv),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)??;
+
+        let (kdf, salt) = match &challenge {
+            RelayAuthChallengeReply::RateLimited { retry_after_secs } => {
+                conn.close(VarInt::from_u32(0), b"rate-limited");
+                return Err(ClientError::AuthRateLimited {
+                    retry_after_secs: (*retry_after_secs).clamp(1, MAX_LOCAL_RETRY_AFTER_SECS),
+                });
+            }
+            RelayAuthChallengeReply::Challenge { kdf, salt, .. } => (*kdf, *salt),
+        };
+
+        // Validar el perfil KDF antes de adquirir la cache o reservar memoria.
+        if kdf != self.credential.expected_kdf() {
+            conn.close(VarInt::from_u32(1), b"bad-kdf");
+            return Err(ClientError::AuthProtocol(
+                RelayAuthError::UnsupportedKdfProfile.to_string(),
+            ));
+        }
+
+        // Derivar dk (una derivacion a la vez por cliente, fuera del hilo de red, usando cache).
+        let dk = {
+            let cache_guard = self.dk_cache.lock().await;
+            if let Some(cached) = cache_guard.as_ref()
+                && cached.kdf == kdf
+                && cached.salt == salt
+            {
+                cached.dk.clone()
+            } else {
+                let pw = Zeroizing::new(self.credential.password_bytes().to_vec());
+                tokio::task::spawn_blocking(move || derive_relay_dk(pw.as_slice(), &salt, kdf))
+                    .await
+                    .map_err(|e| ClientError::AuthProtocol(format!("tarea KDF: {e}")))?
+                    .map_err(|e| ClientError::AuthProtocol(e.to_string()))?
+            }
+        };
+
+        // Vuelo 3: RelayAuthConfirm.
+        let (awaiting_result, confirm) = term_auth
+            .handle_challenge(&challenge, |_, _| Ok(dk.clone()))
+            .map_err(|e| match e {
+                RelayAuthError::RateLimited { retry_after_secs } => ClientError::AuthRateLimited {
+                    retry_after_secs: retry_after_secs.clamp(1, MAX_LOCAL_RETRY_AFTER_SECS),
+                },
+                other => ClientError::AuthProtocol(other.to_string()),
+            })?;
+        write_message(&mut send, &confirm).await?;
+
+        // Vuelo 4: RelayAuthResult. Solo tras verificar server_confirmation se envia el ID.
+        let result = timeout(RESPONSE_TIMEOUT, read_message::<RelayAuthResult>(&mut recv))
+            .await
+            .map_err(|_| ClientError::Timeout)??;
+        match awaiting_result.verify_server(&result) {
+            Ok(()) => {
+                let mut cache_guard = self.dk_cache.lock().await;
+                *cache_guard = Some(CachedDk { kdf, salt, dk });
+            }
+            Err(RelayAuthError::Rejected) => {
+                conn.close(VarInt::from_u32(0), b"auth-rejected");
+                return Err(ClientError::AuthRejected);
+            }
+            Err(RelayAuthError::ServerConfirmationFailed) => {
+                conn.close(VarInt::from_u32(1), b"relay-unverified");
+                return Err(ClientError::RelayUnverified);
+            }
+            Err(other) => {
+                conn.close(VarInt::from_u32(1), b"auth-error");
+                return Err(ClientError::AuthProtocol(other.to_string()));
+            }
+        }
+
         write_message(&mut send, &request).await?;
         Ok((conn, send, recv))
     }

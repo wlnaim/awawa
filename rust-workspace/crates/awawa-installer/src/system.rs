@@ -37,6 +37,10 @@ pub trait System {
     /// Binario de la carga embebida, con su SHA-256 ya verificado.
     fn payload(&mut self, name: &str) -> Result<Vec<u8>, String>;
     fn write_file(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String>;
+    /// Escribe la contrasena del relay cifrada con DPAPI por maquina en `path`.
+    fn write_relay_secret(&mut self, path: &Path, password: &str) -> Result<(), String>;
+    /// Genera y escribe `relay-auth.bin` con DACL protegida (+ lectura LOCAL SERVICE).
+    fn write_relay_auth_verifier(&mut self, path: &Path, password: &str) -> Result<(), String>;
     /// Fija dueno BA y la DACL de `INSTALL_FILE_SDDL` en un binario instalado.
     fn secure_install_file(&mut self, path: &Path) -> Result<(), String>;
     fn read_file(&mut self, path: &Path) -> Result<Vec<u8>, String>;
@@ -66,6 +70,7 @@ pub trait System {
 #[derive(Default)]
 pub struct Secrets {
     pub password: Option<Zeroizing<String>>,
+    pub relay_password: Option<Zeroizing<String>>,
 }
 
 impl core::fmt::Debug for Secrets {
@@ -181,6 +186,30 @@ impl Runner<'_> {
             Action::CreateRelayDataDir(dir) => self.sys.create_relay_data_dir(dir),
             Action::CreateDir(dir) => self.sys.create_dir(dir),
             Action::WriteFile { path, bytes, .. } => self.sys.write_file(path, bytes),
+            Action::WriteRelaySecret { path, .. } => {
+                let pw = secrets
+                    .relay_password
+                    .as_ref()
+                    .ok_or("falta la contrasena del relay")?;
+                if !password_len_ok(pw) {
+                    return Err(
+                        "la contrasena del relay debe tener entre 12 y 128 caracteres".into(),
+                    );
+                }
+                self.sys.write_relay_secret(path, pw)
+            }
+            Action::WriteRelayAuthVerifier { path } => {
+                let pw = secrets
+                    .relay_password
+                    .as_ref()
+                    .ok_or("falta la contrasena del relay")?;
+                if !password_len_ok(pw) {
+                    return Err(
+                        "la contrasena del relay debe tener entre 12 y 128 caracteres".into(),
+                    );
+                }
+                self.sys.write_relay_auth_verifier(path, pw)
+            }
             Action::RemoveFile(path) => self.sys.remove_file(path),
             Action::RemoveDir(path) => self.remove_dir(path),
             Action::RemoveDirIfEmpty(path) => {
@@ -209,20 +238,13 @@ impl Runner<'_> {
                 self.outcome.host = Some(host);
                 Ok(())
             }
-            Action::WriteConnectionFile { path, relay, pin } => {
-                let relay_pin = self.sys.read_file(pin)?;
-                connection::validate_pin(&relay_pin)?;
+            Action::WriteConnectionFile { path, relay } => {
                 let info = ConnectionInfo {
                     relay_addr: relay.clone(),
-                    relay_pin,
                     host: self.outcome.host.clone(),
                 };
                 info.validate()?;
                 self.sys.write_file(path, info.to_text().as_bytes())?;
-                self.note(&format!(
-                    "huella del pin del relay: {}",
-                    connection::pin_fingerprint(&info.relay_pin)
-                ));
                 self.outcome.connection_file = Some(path.clone());
                 self.outcome.connection = Some(info);
                 Ok(())
@@ -380,6 +402,9 @@ pub(crate) mod fake {
         pub identity: Option<HostIdentity>,
         /// Contrasenas que llegaron a la pipe (para comprobar la entrega).
         pub delivered: Vec<String>,
+        /// Contrasenas de relay recibidas por write_relay_secret / write_relay_auth_verifier.
+        pub relay_secrets: Vec<(PathBuf, String)>,
+        pub relay_verifiers: Vec<(PathBuf, String)>,
         /// Respuestas `NotRunning` antes de aceptar en la pipe.
         pub pipe_not_ready: u32,
         /// Certificado que "crea" el relay al arrancar la tarea.
@@ -396,6 +421,8 @@ pub(crate) mod fake {
                 verifier: UnattendedStatus::NotConfigured,
                 identity: None,
                 delivered: Vec::new(),
+                relay_secrets: Vec::new(),
+                relay_verifiers: Vec::new(),
                 pipe_not_ready: 0,
                 relay_cert: None,
                 fail_validation: false,
@@ -435,6 +462,20 @@ pub(crate) mod fake {
         fn write_file(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
             self.call(format!("write {} {}", path.display(), bytes.len()));
             self.files.insert(path.to_path_buf(), bytes.to_vec());
+            Ok(())
+        }
+        fn write_relay_secret(&mut self, path: &Path, password: &str) -> Result<(), String> {
+            self.call(format!("write_relay_secret {}", path.display()));
+            self.relay_secrets
+                .push((path.to_path_buf(), password.to_owned()));
+            self.files.insert(path.to_path_buf(), b"DPAPI-SIM".to_vec());
+            Ok(())
+        }
+        fn write_relay_auth_verifier(&mut self, path: &Path, password: &str) -> Result<(), String> {
+            self.call(format!("write_relay_auth_verifier {}", path.display()));
+            self.relay_verifiers
+                .push((path.to_path_buf(), password.to_owned()));
+            self.files.insert(path.to_path_buf(), b"AWRV-SIM".to_vec());
             Ok(())
         }
         fn secure_install_file(&mut self, path: &Path) -> Result<(), String> {
@@ -574,7 +615,7 @@ pub(crate) mod fake {
 mod tests {
     use super::fake::FakeSystem;
     use super::*;
-    use crate::connection::tests::{sample_key, sample_pin};
+    use crate::connection::tests::sample_key;
     use crate::paths::Layout;
     use crate::plan::{
         HostOptions, OperatorOptions, UninstallOptions, host_plan, operator_plan, render,
@@ -582,20 +623,21 @@ mod tests {
     };
 
     const PASSWORD: &str = "Contrasena-Secreta-2026";
+    const RELAY_PASSWORD: &str = "Contrasena-Relay-2026";
 
     fn host_opts(unattended: bool) -> HostOptions {
         HostOptions {
             unattended,
             autostart: false,
             public_relay: "192.168.1.20:4433".into(),
-            external_relay_pin: None,
+            local_relay: true,
             connection_file: Some(r"C:\Users\Prueba\Desktop\Awawa-conexion.rrs".into()),
         }
     }
 
     fn fake_with_relay(layout: &Layout) -> FakeSystem {
         let mut sys = FakeSystem::new();
-        sys.relay_cert = Some((layout.relay_cert(), sample_pin()));
+        sys.relay_cert = Some((layout.relay_cert(), vec![0x30, 0x03, 1, 2, 3]));
         // Binario instalado de una version previa, por si el plan quita el servicio.
         sys.files
             .insert(layout.exe("awawa-service.exe"), b"MZ".to_vec());
@@ -605,6 +647,14 @@ mod tests {
     fn secrets() -> Secrets {
         Secrets {
             password: Some(Zeroizing::new(PASSWORD.to_owned())),
+            relay_password: Some(Zeroizing::new(RELAY_PASSWORD.to_owned())),
+        }
+    }
+
+    fn relay_only_secrets() -> Secrets {
+        Secrets {
+            password: None,
+            relay_password: Some(Zeroizing::new(RELAY_PASSWORD.to_owned())),
         }
     }
 
@@ -627,11 +677,17 @@ mod tests {
             .chain(std::iter::once(&render(plan)))
         {
             assert!(!text.contains(PASSWORD), "contrasena filtrada en: {text}");
+            assert!(
+                !text.contains(RELAY_PASSWORD),
+                "contrasena del relay filtrada en: {text}"
+            );
         }
         for bytes in sys.files.values() {
+            let s = String::from_utf8_lossy(bytes);
+            assert!(!s.contains(PASSWORD), "contrasena en un archivo");
             assert!(
-                !String::from_utf8_lossy(bytes).contains(PASSWORD),
-                "contrasena en un archivo"
+                !s.contains(RELAY_PASSWORD),
+                "contrasena del relay en un archivo"
             );
         }
     }
@@ -673,10 +729,10 @@ mod tests {
             .unwrap();
         let parsed = ConnectionInfo::parse(file).unwrap();
         assert_eq!(parsed.relay_addr, "192.168.1.20:4433");
-        assert_eq!(parsed.relay_pin, sample_pin());
         assert_eq!(parsed.host, Some(host));
         assert_eq!(outcome.connection, Some(parsed));
-        assert!(lines.iter().any(|l| l.contains("huella del pin del relay")));
+        assert_eq!(sys.relay_secrets.len(), 1);
+        assert_eq!(sys.relay_verifiers.len(), 1);
         assert_no_password(&sys, &lines, &plan);
     }
 
@@ -714,7 +770,7 @@ mod tests {
         let layout = Layout::for_tests();
         let plan = host_plan(&layout, &host_opts(false)).unwrap();
         let mut sys = fake_with_relay(&layout);
-        let (result, lines) = run(&plan, &mut sys, &Secrets::default());
+        let (result, lines) = run(&plan, &mut sys, &relay_only_secrets());
         let outcome = result.unwrap();
         assert!(outcome.host.is_none());
         assert!(!sys.calls.iter().any(|c| c.starts_with("admin_request")));
@@ -735,13 +791,13 @@ mod tests {
     }
 
     #[test]
-    fn host_con_relay_publico_no_instala_relay_y_el_rrs_lleva_su_pin() {
+    fn host_con_relay_publico_no_instala_relay_y_usa_secreto_dpapi() {
         let layout = Layout::for_tests();
-        let pin = layout.operator_conn_dir().join("host-relay-cert.der");
+        let secret = layout.host_relay_secret();
         for unattended in [false, true] {
             let opts = HostOptions {
                 public_relay: "203.0.113.10:4433".into(),
-                external_relay_pin: Some(sample_pin()),
+                local_relay: false,
                 ..host_opts(unattended)
             };
             let plan = host_plan(&layout, &opts).unwrap();
@@ -750,7 +806,8 @@ mod tests {
             sys.relay_cert = None;
             sys.files
                 .insert(layout.exe("awawa-relay.exe"), b"MZ".to_vec());
-            sys.files.insert(layout.relay_cert(), sample_pin());
+            sys.files
+                .insert(layout.relay_cert(), vec![0x30, 0x03, 1, 2, 3]);
             let (result, lines) = run(&plan, &mut sys, &secrets());
             let outcome = result.unwrap();
 
@@ -779,17 +836,20 @@ mod tests {
             // El relay local se retira, pero sus datos se conservan.
             assert!(!sys.files.contains_key(&layout.exe("awawa-relay.exe")));
             assert!(sys.files.contains_key(&layout.relay_cert()));
-            // El pin va a conexion\ y los accesos directos lo usan junto con la direccion externa.
-            assert_eq!(sys.files.get(&pin), Some(&sample_pin()));
+            // El secreto DPAPI va a conexion\ y los accesos directos lo usan junto con la direccion externa.
+            assert_eq!(
+                sys.relay_secrets,
+                vec![(secret.clone(), RELAY_PASSWORD.to_owned())]
+            );
+            assert!(sys.relay_verifiers.is_empty());
             assert!(sys.calls.iter().any(|c| c.starts_with("shortcut")
-                && c.contains(r#"--relay 203.0.113.10:4433 --relay-pin "C:\Program Files\Awawa\conexion\host-relay-cert.der""#)));
+                && c.contains(r#"--relay 203.0.113.10:4433 --relay-secret "C:\Program Files\Awawa\conexion\host-relay.secret""#)));
             assert_eq!(
                 sys.calls
                     .iter()
                     .any(|c| c.contains("awawa-service.exe\" install --relay 203.0.113.10:4433")),
                 unattended
             );
-            // El .rrs lleva la direccion externa y el pin de conexion\.
             let parsed = ConnectionInfo::parse(
                 sys.files
                     .get(opts.connection_file.as_ref().unwrap())
@@ -797,7 +857,6 @@ mod tests {
             )
             .unwrap();
             assert_eq!(parsed.relay_addr, "203.0.113.10:4433");
-            assert_eq!(parsed.relay_pin, sample_pin());
             assert_eq!(parsed.host.is_some(), unattended);
             assert_eq!(outcome.connection, Some(parsed));
             assert_no_password(&sys, &lines, &plan);
@@ -809,7 +868,7 @@ mod tests {
         let layout = Layout::for_tests();
         let plan = host_plan(&layout, &host_opts(false)).unwrap();
         let mut sys = FakeSystem::new();
-        let (result, lines) = run(&plan, &mut sys, &Secrets::default());
+        let (result, lines) = run(&plan, &mut sys, &relay_only_secrets());
         let err = result.unwrap_err();
         assert!(err.contains("no aparecio"), "{err}");
         assert!(lines.last().unwrap().contains("ERROR"));
@@ -842,7 +901,7 @@ mod tests {
         assert!(expected > 0, "falla en una accion intermedia");
         let mut sys = fake_with_relay(&layout);
         sys.fail_validation = true;
-        let err = run_plan(&plan, &mut sys, &Secrets::default(), &mut |_| {}).unwrap_err();
+        let err = run_plan(&plan, &mut sys, &relay_only_secrets(), &mut |_| {}).unwrap_err();
         assert_eq!(err.step, expected);
         assert!(
             err.message.contains("dueno no confiable"),
@@ -857,7 +916,7 @@ mod tests {
         let plan = host_plan(&layout, &host_opts(true)).unwrap();
         let mut sys = fake_with_relay(&layout);
         assert!(
-            run(&plan, &mut sys, &Secrets::default())
+            run(&plan, &mut sys, &relay_only_secrets())
                 .0
                 .unwrap_err()
                 .contains("falta la contrasena")
@@ -865,6 +924,7 @@ mod tests {
         let mut sys = fake_with_relay(&layout);
         let short = Secrets {
             password: Some(Zeroizing::new("corta".into())),
+            relay_password: Some(Zeroizing::new(RELAY_PASSWORD.to_owned())),
         };
         let (result, lines) = run(&plan, &mut sys, &short);
         assert!(result.unwrap_err().contains("entre 12 y 128"));
@@ -873,11 +933,10 @@ mod tests {
     }
 
     #[test]
-    fn operador_importa_pin_y_clave() {
+    fn operador_escribe_secreto_y_clave() {
         let layout = Layout::for_tests();
         let connection = ConnectionInfo {
             relay_addr: "192.168.1.20:4433".into(),
-            relay_pin: sample_pin(),
             host: Some(HostIdentity {
                 id: Some(123_456_789),
                 key: sample_key(),
@@ -885,12 +944,12 @@ mod tests {
         };
         let plan = operator_plan(&layout, &OperatorOptions { connection }).unwrap();
         let mut sys = FakeSystem::new();
-        let (result, _) = run(&plan, &mut sys, &Secrets::default());
+        let (result, _) = run(&plan, &mut sys, &relay_only_secrets());
         result.unwrap();
         let dir = layout.operator_conn_dir();
         assert_eq!(
-            sys.files.get(&dir.join("relay-cert.der")),
-            Some(&sample_pin())
+            sys.relay_secrets,
+            vec![(dir.join("relay.secret"), RELAY_PASSWORD.to_owned())]
         );
         assert_eq!(
             sys.files.get(&dir.join("host-key.bin")),
@@ -918,7 +977,8 @@ mod tests {
             sys.service = ServiceState::Running;
             sys.files
                 .insert(layout.exe("awawa-service.exe"), b"MZ".to_vec());
-            sys.files.insert(layout.relay_cert(), sample_pin());
+            sys.files
+                .insert(layout.relay_cert(), vec![0x30, 0x03, 1, 2, 3]);
             sys.files
                 .insert(layout.service_data_dir.join("service.identity"), vec![1]);
             let plan = uninstall_plan(&layout, UninstallOptions { keep_data });

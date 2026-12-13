@@ -48,17 +48,21 @@ pub fn quote(text: &str) -> String {
 }
 
 /// Argumentos del acceso directo de `awawa-host`.
-pub fn host_args(relay: &str, pin: &Path) -> Result<String, String> {
+pub fn host_args(relay: &str, secret: &Path) -> Result<String, String> {
     check_relay_addr(relay)?;
     Ok(format!(
-        "--relay {relay} --relay-pin {}",
-        quote(&path_arg(pin)?)
+        "--relay {relay} --relay-secret {}",
+        quote(&path_arg(secret)?)
     ))
 }
 
 /// Argumentos del acceso directo de `awawa-operator`.
-pub fn operator_args(relay: &str, pin: &Path, host_key: Option<&Path>) -> Result<String, String> {
-    let mut args = host_args(relay, pin)?;
+pub fn operator_args(
+    relay: &str,
+    secret: &Path,
+    host_key: Option<&Path>,
+) -> Result<String, String> {
+    let mut args = host_args(relay, secret)?;
     if let Some(key) = host_key {
         args.push_str(&format!(" --host-key {}", quote(&path_arg(key)?)));
     }
@@ -136,29 +140,29 @@ mod tests {
 
     #[test]
     fn argumentos_de_los_accesos_directos() {
-        let pin = Path::new(r"C:\ProgramData\Awawa-Relay\relay-cert.der");
+        let host_secret = Path::new(r"C:\Program Files\Awawa\conexion\host-relay.secret");
         assert_eq!(
-            host_args("127.0.0.1:4433", pin).unwrap(),
-            r"--relay 127.0.0.1:4433 --relay-pin C:\ProgramData\Awawa-Relay\relay-cert.der"
+            host_args("127.0.0.1:4433", host_secret).unwrap(),
+            "--relay 127.0.0.1:4433 --relay-secret \"C:\\Program Files\\Awawa\\conexion\\host-relay.secret\""
         );
-        let pin = Path::new(r"C:\Program Files\Awawa\conexion\relay-cert.der");
+        let op_secret = Path::new(r"C:\Program Files\Awawa\conexion\relay.secret");
         let key = Path::new(r"C:\Program Files\Awawa\conexion\host-key.bin");
         assert_eq!(
-            operator_args("10.0.0.5:4433", pin, Some(key)).unwrap(),
-            "--relay 10.0.0.5:4433 --relay-pin \"C:\\Program Files\\Awawa\\conexion\\relay-cert.der\" --host-key \"C:\\Program Files\\Awawa\\conexion\\host-key.bin\""
+            operator_args("10.0.0.5:4433", op_secret, Some(key)).unwrap(),
+            "--relay 10.0.0.5:4433 --relay-secret \"C:\\Program Files\\Awawa\\conexion\\relay.secret\" --host-key \"C:\\Program Files\\Awawa\\conexion\\host-key.bin\""
         );
-        assert!(operator_args("10.0.0.5:4433 --x", pin, None).is_err());
+        assert!(operator_args("10.0.0.5:4433 --x", op_secret, None).is_err());
     }
 
     #[test]
     fn el_comando_se_muestra_entrecomillado() {
         let cmd = CommandSpec::new(
             PathBuf::from(r"C:\Program Files\R\awawa-service.exe"),
-            &["install", "--relay-pin", r"C:\Program Data\c.der"],
+            &["install", "--relay-secret", r"C:\Program Data\relay.secret"],
         );
         assert_eq!(
             cmd.to_string(),
-            "\"C:\\Program Files\\R\\awawa-service.exe\" install --relay-pin \"C:\\Program Data\\c.der\""
+            "\"C:\\Program Files\\R\\awawa-service.exe\" install --relay-secret \"C:\\Program Data\\relay.secret\""
         );
     }
 }

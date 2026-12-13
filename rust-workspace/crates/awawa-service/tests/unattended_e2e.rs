@@ -34,12 +34,15 @@ use awawa_protocol::unattended::{
 use awawa_protocol::unattended_channel::{SigningKey, VerifyingKey};
 use awawa_protocol::{
     ClientToHostMessage, HostToClientMessage, KeyState, MonitorDescriptor,
-    OperatorUnattendedHandshake, OperatorUnattendedSession, SessionId, UnattendedChannelError,
-    UnattendedHelloReply, UnattendedVerdict, VIDEO_RECORD_PREFIX_LEN, VideoCodec,
-    VideoPacketHeader, decode_message, encode_message,
+    OperatorUnattendedHandshake, OperatorUnattendedSession, OperatorUnattendedV2Handshake,
+    PakeRejectReason, PendingPakeAttempt, ServiceHelloRejection, ServicePakeOutcome, SessionId,
+    UnattendedChannelError, UnattendedHello, UnattendedHelloReply, UnattendedPakeConfirm,
+    UnattendedPakeReply, UnattendedVerdict, VIDEO_RECORD_PREFIX_LEN, VideoCodec, VideoPacketHeader,
+    decode_message, encode_message,
 };
 use awawa_relay::{
-    RelayClient, RelayConfig, RelayHandle, RelayIdentity, RelayPin, RelayServer, RelayedStream,
+    RelayAuthVerifier, RelayClient, RelayConfig, RelayCredential, RelayHandle, RelayIdentity,
+    RelayServer, RelayedStream,
 };
 use awawa_service::agent_pipe::{
     AgentToService, AgentVideo, MAX_AGENT_CONTROL_FRAME, ProbeKind, ServiceToAgent,
@@ -60,6 +63,7 @@ use zeroize::Zeroizing;
 
 const TARGET: u32 = 123_456_789;
 const PW: &str = "Clave-Desatendida-2026";
+const RELAY_PW: &str = "Clave-Relay-Desatendido-2026!";
 const WIN_SESSION: u32 = 2;
 const USER_SID: &str = "S-1-5-21-1-2-3-1001";
 const STEP: Duration = Duration::from_secs(5);
@@ -106,6 +110,41 @@ impl ServiceAuth for SimAuth {
         let record = AuditRecord::new(0, event, operator).with_source(source);
         self.audit.lock().unwrap().write_record(&record).unwrap();
         UnattendedVerdict::from_result(&result)
+    }
+
+    fn begin_pake_v2(
+        &mut self,
+        source: &str,
+        hello: &UnattendedHello,
+        expected_target_id: u32,
+        identity_seed: &[u8; 32],
+    ) -> Result<(PendingPakeAttempt, UnattendedHelloReply), ServiceHelloRejection> {
+        self.inner
+            .begin_pake_v2(source, hello, expected_target_id, identity_seed)
+    }
+
+    fn finish_pake_v2(
+        &mut self,
+        operator: &str,
+        source: &str,
+        pending: PendingPakeAttempt,
+        confirm: &UnattendedPakeConfirm,
+    ) -> ServicePakeOutcome {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let outcome = self.inner.finish_pake_v2(pending, confirm, Instant::now());
+        let event = match &outcome {
+            ServicePakeOutcome::Granted { .. } => AuditEvent::AuthSucceeded,
+            ServicePakeOutcome::Rejected {
+                reason: PakeRejectReason::Throttled { retry_after, .. },
+                ..
+            } => AuditEvent::AuthThrottled {
+                retry_after_secs: retry_after.as_secs().max(1),
+            },
+            ServicePakeOutcome::Rejected { .. } => AuditEvent::AuthFailed,
+        };
+        let record = AuditRecord::new(0, event, operator).with_source(source);
+        self.audit.lock().unwrap().write_record(&record).unwrap();
+        outcome
     }
 
     fn current_status(&mut self) -> UnattendedStatus {
@@ -229,7 +268,7 @@ impl AgentPlatform for SimPlatform {
 
 struct Harness {
     relay_addr: SocketAddr,
-    pin: RelayPin,
+    relay_cred: RelayCredential,
     relay: RelayHandle,
     key: VerifyingKey,
     auth: Arc<Mutex<SimAuth>>,
@@ -255,13 +294,15 @@ fn monitors() -> Vec<MonitorDescriptor> {
 
 async fn start() -> Harness {
     let identity = RelayIdentity::generate().unwrap();
-    let pin = identity.pin();
+    let verifier = RelayAuthVerifier::from_password_for_tests(RELAY_PW).unwrap();
+    let relay_cred = RelayCredential::for_tests(RELAY_PW);
     let config = RelayConfig {
         lookup_attempts_per_minute: NonZeroU32::new(1000).unwrap(),
         register_attempts_per_minute: NonZeroU32::new(1000).unwrap(),
         ..RelayConfig::default()
     };
-    let server = RelayServer::bind("127.0.0.1:0".parse().unwrap(), &identity, config).unwrap();
+    let server =
+        RelayServer::bind("127.0.0.1:0".parse().unwrap(), &identity, verifier, config).unwrap();
     let relay_addr = server.local_addr().unwrap();
     let relay = server.handle();
     tokio::spawn(server.run());
@@ -309,15 +350,15 @@ async fn start() -> Harness {
         events_rx,
         timings,
     );
-    let client_pin = pin.clone();
+    let client_cred = relay_cred.clone();
     let service = tokio::spawn(async move {
-        let client = RelayClient::new(relay_addr, client_pin).unwrap();
+        let client = RelayClient::new(relay_addr, client_cred).unwrap();
         service.run(&client).await;
         client.close();
     });
     Harness {
         relay_addr,
-        pin,
+        relay_cred,
         relay,
         key,
         auth,
@@ -357,7 +398,7 @@ impl Harness {
         read_video: bool,
     ) -> Operator {
         self.wait_registered().await;
-        let client = RelayClient::new(self.relay_addr, self.pin.clone()).unwrap();
+        let client = RelayClient::new(self.relay_addr, self.relay_cred.clone()).unwrap();
         let mut stream = client
             .connect_operator(SessionId::parse(&TARGET.to_string()).unwrap())
             .await
@@ -970,7 +1011,7 @@ async fn pid_ajeno_en_la_pipe_y_sin_consola() {
 async fn version_incompatible_no_cuenta_intento() {
     let h = start().await;
     h.wait_registered().await;
-    let client = RelayClient::new(h.relay_addr, h.pin.clone()).unwrap();
+    let client = RelayClient::new(h.relay_addr, h.relay_cred.clone()).unwrap();
     let mut stream = client
         .connect_operator(SessionId::parse(&TARGET.to_string()).unwrap())
         .await
@@ -1680,4 +1721,155 @@ async fn motivo_de_captura_distinto_del_aviso_usa_el_texto_generico() {
         let lines = h.audit_lines();
         assert_eq!(count(&lines, "agent_failed"), i + 1, "{lines:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v2_flujo_completo_sin_clave_fijada_y_coexistencia_con_v1_y_version_desconocida() {
+    let mut h = start().await;
+    h.wait_registered().await;
+
+    // 1. Conectar por v2 (solo ID + contraseña, sin clave pública del host).
+    let client = RelayClient::new(h.relay_addr, h.relay_cred.clone()).unwrap();
+    let mut stream = timeout(
+        STEP,
+        client.connect_operator(SessionId::parse(&TARGET.to_string()).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (op_h, hello) = OperatorUnattendedV2Handshake::start(TARGET, "TecnicoV2").unwrap();
+    stream
+        .send_frame(&encode_message(&hello).unwrap())
+        .await
+        .unwrap();
+    let reply_bytes = timeout(STEP, stream.recv_frame()).await.unwrap().unwrap();
+    let hello_reply: UnattendedHelloReply = decode_message(&reply_bytes).unwrap();
+    let (op_wait, confirm) = op_h
+        .handle_reply(&hello_reply, Zeroizing::new(PW.to_owned()), &FastKdf)
+        .unwrap();
+    stream
+        .send_frame(&encode_message(&confirm).unwrap())
+        .await
+        .unwrap();
+    let verdict_bytes = timeout(STEP, stream.recv_frame()).await.unwrap().unwrap();
+    let verdict: UnattendedPakeReply = decode_message(&verdict_bytes).unwrap();
+    let mut op_session = op_wait.handle_verdict(&verdict).unwrap();
+
+    // El agente arranca y el operador recibe DisplayTopologyChanged.
+    let mut conn = timeout(STEP, h.agents.recv()).await.unwrap().unwrap();
+    send_to_service(
+        &mut conn.pipe,
+        &AgentToService::Started {
+            monitors: monitors(),
+        },
+    )
+    .await
+    .unwrap();
+    let frame = timeout(STEP, stream.recv_frame()).await.unwrap().unwrap();
+    let plain = op_session.channel.open(&frame).unwrap();
+    let msg: HostToClientMessage = decode_message(&plain).unwrap();
+    assert!(matches!(
+        msg,
+        HostToClientMessage::DisplayTopologyChanged { .. }
+    ));
+
+    // Rotar la contraseña durante la sesión v2 activa la termina por revalidación.
+    h.auth
+        .lock()
+        .unwrap()
+        .inner
+        .credentials_mut()
+        .rotate("Clave-Rotada-Activa-2026!", &FastKdf)
+        .unwrap();
+    let rev_frame = timeout(STEP, stream.recv_frame()).await.unwrap().unwrap();
+    let rev_plain = op_session.channel.open(&rev_frame).unwrap();
+    let rev_msg: HostToClientMessage = decode_message(&rev_plain).unwrap();
+    assert!(matches!(
+        rev_msg,
+        HostToClientMessage::SessionRevoked { .. }
+    ));
+    drop(conn);
+    drop(stream);
+
+    // 2. Coexistencia: tras re-registro, un operador v1 con clave fijada sigue conectando con la nueva clave.
+    let op_v1 = h
+        .operator(&h.key.clone(), "Clave-Rotada-Activa-2026!")
+        .await;
+    assert!(op_v1.result.is_ok(), "v1 debe seguir funcionando");
+    let conn_v1 = timeout(STEP, h.agents.recv()).await.unwrap().unwrap();
+    drop(conn_v1);
+    drop(op_v1);
+    h.wait_registered().await;
+
+    // 3. Versión desconocida (99) responde UnsupportedProtocolVersion { supported: 2 } sin contar intento.
+    let calls_before = h.calls.load(Ordering::SeqCst);
+    let mut s_unknown = timeout(
+        STEP,
+        client.connect_operator(SessionId::parse(&TARGET.to_string()).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (_, mut bad_hello) = OperatorUnattendedV2Handshake::start(TARGET, "TecnicoV99").unwrap();
+    bad_hello.protocol_version = 99;
+    s_unknown
+        .send_frame(&encode_message(&bad_hello).unwrap())
+        .await
+        .unwrap();
+    let r_bytes = timeout(STEP, s_unknown.recv_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    let r_msg: UnattendedHelloReply = decode_message(&r_bytes).unwrap();
+    assert_eq!(
+        r_msg,
+        UnattendedHelloReply::UnsupportedProtocolVersion { supported: 2 }
+    );
+    assert_eq!(h.calls.load(Ordering::SeqCst), calls_before);
+
+    // 4. Sin sesión de usuario en v2: rechazo genérico sin contar intento.
+    *h.state.console.lock().unwrap() = None;
+    h.wait_registered().await;
+    let mut s_noconsole = timeout(
+        STEP,
+        client.connect_operator(SessionId::parse(&TARGET.to_string()).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (op_nc, hello_nc) = OperatorUnattendedV2Handshake::start(TARGET, "TecnicoNC").unwrap();
+    s_noconsole
+        .send_frame(&encode_message(&hello_nc).unwrap())
+        .await
+        .unwrap();
+    let r_nc: UnattendedHelloReply = decode_message(
+        &timeout(STEP, s_noconsole.recv_frame())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let (wait_nc, conf_nc) = op_nc
+        .handle_reply(
+            &r_nc,
+            Zeroizing::new("Clave-Rotada-Activa-2026!".to_owned()),
+            &FastKdf,
+        )
+        .unwrap();
+    s_noconsole
+        .send_frame(&encode_message(&conf_nc).unwrap())
+        .await
+        .unwrap();
+    let v_nc: UnattendedPakeReply = decode_message(
+        &timeout(STEP, s_noconsole.recv_frame())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        wait_nc.handle_verdict(&v_nc).unwrap_err(),
+        UnattendedChannelError::Rejected { retry_after: None }
+    );
+    assert_eq!(h.calls.load(Ordering::SeqCst), calls_before);
 }

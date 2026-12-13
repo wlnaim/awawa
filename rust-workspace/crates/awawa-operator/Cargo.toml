@@ -7,6 +7,7 @@ description = "Consola/Visor del Agente de Soporte que solicita control remoto m
 
 [dependencies]
 awawa-protocol = { path = "../awawa-protocol" }
+awawa-service = { path = "../awawa-service" }
 capture-win = { path = "../capture-win" }
 awawa-relay = { path = "../awawa-relay" }
 awawa-diag = { path = "../awawa-diag" }

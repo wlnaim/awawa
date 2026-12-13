@@ -4,7 +4,7 @@
 //! pantalla + mouse + teclado; el formulario no ofrece ninguna otra.
 //!
 //! Dos modos: bajo demanda (ID de sesion + contrasena temporal) y equipo desatendido (ID del equipo
-//! + contrasena persistente, sin normalizar, contra la clave del servicio fijada con `--host-key`).
+//! + contrasena persistente, sin normalizar; v2 por defecto o v1 con clave fijada `--host-key`).
 
 use std::fmt;
 
@@ -31,7 +31,7 @@ pub enum ConnectMode {
     /// ID y contrasena temporal que genera el host; exige la aprobacion local.
     #[default]
     OnDemand,
-    /// ID del equipo y contrasena persistente; exige la clave del servicio fijada (`--host-key`).
+    /// ID del equipo y contrasena persistente (v2 sin archivo, o v1 si se inicio con `--host-key`).
     Unattended,
 }
 
@@ -42,6 +42,8 @@ pub struct FormInput {
     pub session_id: String,
     pub password: String,
     pub agent_name: String,
+    /// Alias opcional para guardar la estacion en la libreta local (solo modo desatendido).
+    pub alias: String,
 }
 
 impl fmt::Debug for FormInput {
@@ -140,16 +142,39 @@ pub fn sanitize_agent_name(raw: &str) -> String {
     sanitize_text(raw, MAX_NAME_CHARS)
 }
 
+/// Comprueba que un prefijo opcional de relay tenga la forma `[A-Za-z0-9_-]` (1..=16).
+fn is_valid_relay_prefix(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 16
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Analiza un ID de 9 digitos tolerando e ignorando un prefijo opcional de relay (`A1/XXX-XXX-XXX`)
+/// sin depender del catalogo retirado.
+fn parse_session_id_local(raw: &str) -> Result<SessionId, FormError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(FormError::IdEmpty);
+    }
+    let id_part = match trimmed.split_once('/') {
+        Some((prefix, rest)) => {
+            let prefix = prefix.trim();
+            if !is_valid_relay_prefix(prefix) || rest.contains('/') {
+                return Err(FormError::IdInvalid);
+            }
+            rest.trim()
+        }
+        None => trimmed,
+    };
+    SessionId::parse(id_part).map_err(|_| FormError::IdInvalid)
+}
+
 /// Valida el formulario completo. El ID admite 9 digitos (`XXX-XXX-XXX`) con prefijo opcional de
 /// relay (`A1/XXX-XXX-XXX`), espacios y guiones.
 pub fn validate(input: &FormInput) -> Result<ConnectionParams, FormError> {
-    let id_text = input.session_id.trim();
-    if id_text.is_empty() {
-        return Err(FormError::IdEmpty);
-    }
-    let routed =
-        awawa_protocol::parse_routed_session_id(id_text).map_err(|_| FormError::IdInvalid)?;
-    let session_id = routed.session_id;
+    let session_id = parse_session_id_local(&input.session_id)?;
 
     // Bajo demanda la contrasena se normaliza (espacios y guiones no cuentan); la desatendida se
     // envia tal como se escribio, asi que solo se rechaza la vacia.
@@ -226,6 +251,7 @@ mod tests {
             session_id: id.to_string(),
             password: pw.to_string(),
             agent_name: name.to_string(),
+            alias: String::new(),
         }
     }
 
@@ -428,8 +454,20 @@ mod tests {
             session_id: "A1/482-910-337".into(),
             password: "abcd-efgh".into(),
             agent_name: "Soporte".into(),
+            alias: String::new(),
         };
         let params = validate(&input).unwrap();
         assert_eq!(params.session_id.formatted(), "482-910-337");
+
+        // Casos trasladados de `relay_catalog`: prefijo con espacios aceptado; malformados rechazados.
+        assert_eq!(
+            parse_session_id_local("a1 / 987 654 321")
+                .unwrap()
+                .formatted(),
+            "987-654-321"
+        );
+        assert!(parse_session_id_local("/123-456-789").is_err());
+        assert!(parse_session_id_local("A1/12345").is_err());
+        assert!(parse_session_id_local("A1/123/456-789").is_err());
     }
 }

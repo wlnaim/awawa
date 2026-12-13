@@ -54,20 +54,21 @@ Awawa permite que un agente de soporte vea y controle el escritorio de otro equi
 - **Cifrado de extremo a extremo.**
   - El canal se establece con un intercambio de claves autenticado por contraseña (SPAKE2), se deriva con HKDF y se cifra con ChaCha20-Poly1305.
   - Ambos lados muestran un código de verificación (SAS) para compararlo.
-- **Relay ciego.**
+- **Relay ciego autenticado (`support-relay/2`).**
   - Un relay QUIC (UDP 4433) empareja a ambas partes sin poder leer el tráfico.
-  - Las sesiones caducan (TTL) y hay límite de conexiones por IP.
-  - Los clientes fijan la clave del relay (pin del certificado).
+  - Los clientes y el relay se autentican mutuamente por contraseña (SPAKE2 ligado a TLS 1.3), sin necesidad de fijar certificados ni distribuir archivos `.der`.
+  - Las sesiones caducan (TTL) y hay límite de conexiones y throttling de autenticación por IP.
 - **Captura de pantalla eficiente.** Usa DXGI Desktop Duplication o Windows Graphics Capture, con respaldo GDI. Solo envía los mosaicos que cambian, comprimidos con zstd.
 - **Control de teclado y ratón seguro.** La entrada se inyecta con `SendInput` solo mientras haya una sesión aprobada y activa. Si se pierde el latido o se revoca la sesión, se liberan todas las teclas y botones.
 - **Acceso desatendido (opcional).**
-  - Un servicio de Windows permite conectarse con una contraseña persistente.
-  - Esa contraseña se guarda como verificador Argon2id protegido con DPAPI, nunca en texto plano.
+  - Un servicio de Windows permite conectarse con el ID permanente del equipo (`XXX-XXX-XXX`) y una contraseña persistente, sin necesidad de intercambiar archivos `.rrs` ni claves públicas (SPAKE2 v2 sobre clave derivada).
+  - La contraseña se guarda como verificador Argon2id protegido con DPAPI, nunca en texto plano.
+  - El agente incluye una libreta local de estaciones guardadas (`%APPDATA%\Awawa\stations.txt`, sin secretos).
   - Las operaciones quedan auditadas y se muestra un banner en la sesión del usuario.
-- **Instalador gráfico.** `Awawa-Setup` instala el rol *Equipo que recibe soporte* (receptor, relay local y, opcionalmente, acceso desatendido) o el rol *Agente de soporte*.
+- **Instalador gráfico.** `Awawa-Setup` instala el rol *Recibir soporte (Host)* (receptor, relay externo o local y, opcionalmente, acceso desatendido) o el rol *Dar soporte (Agente de soporte)*.
   - Lleva los binarios embebidos y verifica su SHA-256 al extraerlos.
-  - Genera un archivo de conexión (`.rrs`) sin secretos.
-  - Permite reconfigurar o desinstalar.
+  - Guarda la contraseña del relay protegida con DPAPI por máquina.
+  - Permite exportar un archivo de conexión (`.rrs`) opcional sin secretos, reconfigurar o desinstalar.
 - **Ejecutables endurecidos.** Runtime de C enlazado de forma estática, Control Flow Guard activo, manifiestos con DPI PerMonitorV2 y compilación reproducible.
 
 ## Componentes
@@ -113,12 +114,14 @@ Para firmar con Authenticode se agrega `-CertThumbprint <huella>`.
 
 ## Uso rápido
 
-1. En el equipo que recibe soporte, ejecuta `Awawa-Setup` y elige el rol **Equipo que recibe soporte**. Copia el archivo de conexión `.rrs` que genera.
-2. En el equipo del agente, ejecuta `Awawa-Setup`, elige **Agente de soporte** y carga el `.rrs`.
-3. En el equipo asistido, abre **Awawa - Este equipo** y comparte el ID y la contraseña con el agente.
-4. El agente se conecta desde **Awawa - Agente de Soporte** y el usuario aprueba la solicitud.
+1. En el equipo que recibe soporte, ejecuta `Awawa-Setup`, elige **Recibir soporte (Host)** e introduce la dirección y contraseña de tu relay (o elige *Relay en este equipo* bajo Opciones avanzadas para red local).
+2. En el equipo del agente, ejecuta `Awawa-Setup`, elige **Dar soporte (Agente de soporte)** e introduce la misma dirección y contraseña del relay.
+3. En el equipo asistido, abre **Awawa - Este equipo** y comparte el ID y la contraseña temporal con el agente (o el ID permanente y la contraseña desatendida si instalaste el servicio).
+4. El agente se conecta desde **Awawa - Agente de Soporte** y, en modo bajo demanda, el usuario aprueba la solicitud.
 
-Para conectar equipos en redes distintas con un relay público en un VPS Linux, consulta [docs/relay-publico.md](docs/relay-publico.md).
+Para conectar equipos en redes distintas con un relay público en un VPS Linux o aprovisionarlo automáticamente en Google Cloud (`scripts/provision-relay-gcp.sh` / `scripts/provision-relay-gcp.ps1`), consulta [docs/relay-publico.md](docs/relay-publico.md).
+
+Para entornos empresariales (relay interno sin salida a Internet, equipos detrás de proxy corporativo o relay en la nube restringido a IPs corporativas), consulta [docs/relay-corporativo.md](docs/relay-corporativo.md).
 
 ## Diagnóstico remoto (aviso)
 

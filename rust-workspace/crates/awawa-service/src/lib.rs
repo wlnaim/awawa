@@ -16,7 +16,7 @@
 //! - [`admin_ops`]: configurar/cambiar/revocar la contrasena persistente sobre el almacen.
 //! - [`admin_pipe`]: pipe de administracion; `awawa-admin` entrega la contrasena y solo el servicio deriva y persiste.
 //! - [`service_identity`]: ID persistente y par Ed25519 del servicio (DPAPI + DACL SY/BA).
-//! - [`relay_config`]: direccion y certificado fijado del relay (configuracion protegida).
+//! - [`relay_config`]: direccion y secreto cifrado del relay (configuracion protegida).
 //! - [`agent_pipe`]: protocolo y pipe con DACL entre el servicio y el agente de sesion.
 //! - [`unattended_net`]: registro en el relay, canal E2E, autenticacion, sesion y cierre ordenado.
 //!
