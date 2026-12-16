@@ -13,6 +13,8 @@ mod tiles;
 #[cfg(windows)]
 mod cascade;
 #[cfg(windows)]
+pub mod desktop_tuning;
+#[cfg(windows)]
 mod dxgi;
 #[cfg(windows)]
 mod gdi;

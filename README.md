@@ -123,6 +123,30 @@ Para conectar equipos en redes distintas con un relay público en un VPS Linux o
 
 Para entornos empresariales (relay interno sin salida a Internet, equipos detrás de proxy corporativo o relay en la nube restringido a IPs corporativas), consulta [docs/relay-corporativo.md](docs/relay-corporativo.md).
 
+## Escritorio del equipo asistido durante el control
+
+Para que el control remoto sea más fluido, mientras dura la sesión Awawa cambia el escritorio del equipo asistido, siempre de forma automática:
+
+- quita el fondo de pantalla y deja el color sólido del usuario;
+- desactiva las animaciones de ventanas, menús y controles, incluidas la sombra del cursor y los subrayados de menú;
+- desactiva la transparencia;
+- al arrastrar una ventana muestra solo su contorno.
+
+No cambia los colores, el tema claro u oscuro ni el suavizado de fuentes. Al terminar la sesión vuelve todo como estaba; si el usuario cambió algo mientras tanto, se respeta.
+
+- **Cuándo no se cambia nada.** Cuando el escritorio es de otra cuenta, por ejemplo si Awawa se abrió con una cuenta de administrador distinta. Tampoco si otro proceso de Awawa ya lo tiene cambiado, ni mientras quede algo por restaurar de una sesión anterior.
+- **Con cualquier fondo.** También se quita, y después vuelve, con presentación de fondos, una imagen distinta en cada monitor o contenido destacado de Windows.
+- **Cuándo no se quita el fondo.** Lo demás sí se aplica en estos casos:
+  - el Explorador de Windows no responde, o una directiva del equipo impide cambiar el fondo;
+  - con una imagen distinta en cada monitor, ya no existe el archivo original de alguna, o lo que se ve no coincide con lo guardado en la configuración de Windows;
+  - no se puede leer, guardar o conservar lo necesario para devolverlo después.
+- **Fondos animados de otros programas.** No se quitan, porque son ventanas propias de esos programas.
+- **Cuándo puede reaparecer el fondo durante el control.** Si se reinicia el Explorador de Windows, o si Windows u otro programa lo cambian. Se queda a la vista hasta el final de esa sesión.
+- **Si se cambia el fondo durante el control.** Si se elige otra imagen, se conserva al terminar; con varios monitores, elegirla solo en uno puede dejar en los demás la imagen general. En cambio, elegir "Color sólido" no tiene efecto, porque Windows ya lo muestra así: al terminar vuelve el fondo anterior.
+- **Con una imagen distinta en cada monitor.** Si el Explorador de Windows no responde al terminar, el equipo se queda sin fondo hasta que Awawa lo reintenta: al volver a abrirse o, con el acceso desatendido, enseguida desde el servicio. Si se borró algún archivo original, o se desconectó un monitor durante el control y se vuelve a conectar después, algún monitor puede mostrar la imagen general en lugar de la suya. La configuración guardada en Windows no se pierde, así que en ambos casos se espera que el fondo original vuelva al iniciar sesión de nuevo.
+- **Si Awawa se cierra de forma inesperada.** El escritorio vuelve la próxima vez que se abre Awawa o al iniciar sesión en Windows. Con el acceso desatendido lo restaura el servicio al terminar la sesión. Para eso se guarda, solo durante el control, un archivo con los valores previos en `%LOCALAPPDATA%\Awawa` y, en modo bajo demanda, una entrada `RunOnce` del usuario. Si esa entrada no se puede crear, la transparencia no se toca.
+- **Si se desinstala justo después de un cierre inesperado.** La transparencia puede quedar desactivada; se vuelve a activar en Configuración > Personalización > Colores.
+
 ## Diagnóstico remoto (aviso)
 
 Para saber por qué un programa de Awawa no arranca o falla, las compilaciones que traen el diagnóstico activado envían **datos técnicos** a un colector propio, sin pedir confirmación en cada ejecución.

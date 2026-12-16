@@ -11,6 +11,8 @@
 //!
 //! Sin `--pipe` valido, o si la pipe no abre, sale sin capturar ni mostrar nada (falla cerrado).
 //! `--once` hace un solo sondeo del escritorio de entrada e imprime el resultado (diagnostico).
+//! `--restore-desktop` devuelve el escritorio que dejo optimizado un agente que murio en plena sesion
+//! y sale, sin ventana ni captura (lo lanza el servicio).
 
 #[cfg(not(target_os = "windows"))]
 fn main() {
@@ -188,6 +190,15 @@ fn forced_init_failure(_renderer: eframe::Renderer) -> Option<Attempt> {
     None
 }
 
+/// Salida del proceso una vez revocada la compuerta: restaura el escritorio, registra (`report` puede
+/// esperar a la red) y termina.
+#[cfg(target_os = "windows")]
+fn exit_agent(code: i32, report: impl FnOnce()) -> ! {
+    capture_win::desktop_tuning::shutdown();
+    report();
+    std::process::exit(code)
+}
+
 #[cfg(target_os = "windows")]
 fn main() {
     use std::sync::{Arc, Mutex};
@@ -195,6 +206,7 @@ fn main() {
     use awawa_protocol::DesktopSessionMonitor;
     use awawa_service::input_desktop::probe_input_desktop;
     use capture_win::ConsentGatedCapturer;
+    use capture_win::desktop_tuning::{self, LogonRecovery};
     use input_win::{ProtectedWindowGuard, windows_input_dispatcher};
 
     use crate::agent::{AgentConfig, AgentExit, BannerInfo, KillSwitch, open_service_pipe};
@@ -212,6 +224,10 @@ fn main() {
             monitor.capture_allowed(),
             monitor.input_allowed()
         );
+        return;
+    }
+    if args == ["--restore-desktop"] {
+        desktop_tuning::restore_desktop(LogonRecovery::Service);
         return;
     }
     let pipe_name = match args.as_slice() {
@@ -238,6 +254,9 @@ fn main() {
         }
     };
 
+    // Lo que haya dejado un agente anterior que murio en plena sesion.
+    desktop_tuning::recover();
+
     let guard = ProtectedWindowGuard::new();
     // Unica via de inyeccion real: el despachador con consentimiento, guardia y heartbeat.
     let gate = SessionGate::new(Box::new(windows_input_dispatcher(guard.clone())));
@@ -253,7 +272,9 @@ fn main() {
                 format!("{e:?}")
             }
         })?;
-        let source = CaptureSource::new(capturer, crate::backends::probe_input_desktop)?;
+        // Antes del primer fotograma; nunca falla.
+        let tuning = desktop_tuning::optimize(LogonRecovery::Service);
+        let source = CaptureSource::new(capturer, crate::backends::probe_input_desktop, tuning)?;
         Ok(Box::new(source) as Box<dyn VideoSource>)
     });
     let focus_guard = guard.clone();
@@ -315,11 +336,12 @@ fn main() {
                 ),
             };
             // `run_agent` ya dejo la compuerta revocada: aqui no hay revocacion que preceder.
-            if let Some((stage, text)) = failure {
-                awawa_diag::fatal(stage, text);
-            }
-            awawa_diag::finish();
-            std::process::exit(code);
+            exit_agent(code, || {
+                if let Some((stage, text)) = failure {
+                    awawa_diag::fatal(stage, text);
+                }
+                awawa_diag::finish();
+            });
         });
     if spawned.is_err() {
         // Ninguna revocacion pendiente: la sesion nunca se activa sin el hilo de la pipe.
@@ -388,12 +410,13 @@ fn main() {
     );
     // Sin banner no hay sesion: `run_ui` ya revoco y se deja salir al hilo de la pipe. La revocacion
     // va primero: `fatal` y `finish` pueden esperar a la red (hasta 1 s).
-    if let Some(cause) = fatal {
-        awawa_diag::fatal(awawa_diag::Stage::GuiInit, &cause);
-    }
-    awawa_diag::finish();
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    std::process::exit(0);
+    exit_agent(0, || {
+        if let Some(cause) = fatal {
+            awawa_diag::fatal(awawa_diag::Stage::GuiInit, &cause);
+        }
+        awawa_diag::finish();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
 }
 
 #[cfg(all(test, target_os = "windows"))]
@@ -412,6 +435,68 @@ mod tests {
             ProtectedWindowGuard::new(),
         )));
         KillSwitch::new(gate)
+    }
+
+    /// Las dos salidas con sesion (hilo de la pipe e hilo principal) en un proceso hijo (este mismo
+    /// ejecutable de pruebas) que sale de verdad por `exit_agent` con el escritorio optimizado desde
+    /// otro hilo. El escritorio es simulado.
+    #[test]
+    fn cada_salida_restaura_el_escritorio_antes_de_registrar() {
+        const CASE: &str = "AWAWA_PRUEBA_SALIDA";
+        const DIR: &str = "AWAWA_PRUEBA_CARPETA";
+        if let (Ok(case), Some(dir)) = (std::env::var(CASE), std::env::var_os(DIR)) {
+            exit_with_live_tuning(&case, dir.into());
+        }
+        for (case, code) in [("pipe", 4), ("principal", 0)] {
+            let dir =
+                std::env::temp_dir().join(format!("agente-salida-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("tests::cada_salida_restaura_el_escritorio_antes_de_registrar")
+                .envs([(CASE, case.as_ref()), (DIR, dir.as_os_str())])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{case}: {output:?}");
+            let log = std::fs::read_to_string(dir.join("registro.txt")).unwrap();
+            let (before, after) = log.split_once("diagnostico").expect("sin diagnostico");
+            assert!(before.contains("fondo quitado"), "{case}: {log}");
+            assert!(before.contains("fondo repuesto"), "{case}: {log}");
+            assert!(before.contains("transparencia Number(1)"), "{case}: {log}");
+            assert_eq!(after.trim(), "", "{case}");
+            assert!(!dir.join("Awawa").exists(), "{case}: quedo el archivo");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn exit_with_live_tuning(case: &str, dir: std::path::PathBuf) -> ! {
+        use capture_win::desktop_tuning::{self, LogonRecovery};
+
+        desktop_tuning::install_simulated(&dir);
+        let (ready, applied) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _tuning = desktop_tuning::optimize(LogonRecovery::Service);
+            ready.send(()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        });
+        applied.recv().unwrap();
+        let report = move || {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("registro.txt"))
+                .unwrap();
+            std::io::Write::write_all(&mut log, b"diagnostico\n").unwrap();
+        };
+        if case == "principal" {
+            exit_agent(0, report);
+        }
+        std::thread::spawn(move || exit_agent(4, report));
+        loop {
+            std::thread::park();
+        }
     }
 
     #[test]

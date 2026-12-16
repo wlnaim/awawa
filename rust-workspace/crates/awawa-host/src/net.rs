@@ -59,6 +59,10 @@ pub const TOPOLOGY_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 /// Tiempo maximo sin un fotograma valido (fallos de captura o desajustes de topologia seguidos)
 /// antes de revocar la sesion con `SessionRevoked`.
 pub const CAPTURE_FAILURE_LIMIT: Duration = Duration::from_secs(3);
+/// Silencio del operador tras el que se da por desconectado: cubre al que pierde la red, se apaga o
+/// se cierra a la fuerza y no puede avisar. El operador envia un `Ping` por segundo. Es el valor de
+/// produccion de `HostNetConfig::operator_silence`.
+pub const OPERATOR_SILENCE_LIMIT: Duration = Duration::from_secs(10);
 /// Segundos que el operador ve en su cuenta regresiva (los del modal local).
 pub const PENDING_APPROVAL_SECS: u16 = 60;
 /// Espera inicial y maxima entre reintentos de registro.
@@ -160,6 +164,8 @@ pub struct HostNetConfig {
     pub video: VideoSourceFactory,
     /// `true` si una ventana protegida del host tiene el foco: el teclado remoto se descarta.
     pub keyboard_blocked: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Silencio del operador que termina la sesion aprobada (`OPERATOR_SILENCE_LIMIT`).
+    pub operator_silence: Duration,
     /// Despierta la UI cuando hay eventos.
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -177,6 +183,7 @@ struct Shared {
     gate: SessionGate,
     video: VideoSourceFactory,
     keyboard_blocked: Arc<dyn Fn() -> bool + Send + Sync>,
+    operator_silence: Duration,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -202,6 +209,7 @@ impl HostNet {
             gate: config.gate,
             video: config.video,
             keyboard_blocked: config.keyboard_blocked,
+            operator_silence: config.operator_silence,
             wake: config.wake,
         };
         let (addr, credential) = (config.relay_addr, config.credential);
@@ -479,6 +487,11 @@ async fn run_session(mut stream: RelayedStream, shared: &Shared) {
     let mut video = Some(video);
     let mut heartbeat = tokio::time::interval(HEARTBEAT_TICK);
     let mut revoked_reason: Option<String> = None;
+    // Ultimo mensaje autenticado del operador. `None` hasta enviar `ApprovalResult` concedido: antes
+    // el operador no envia `Ping`.
+    let mut last_heard: Option<Instant> = None;
+    // El silencio no se declara antes de este instante (ver el tic).
+    let mut silence_check_from = Instant::now();
 
     while alive {
         tokio::select! {
@@ -521,6 +534,7 @@ async fn run_session(mut stream: RelayedStream, shared: &Shared) {
                     bounds = VirtualDesktopBounds::from_monitors(&monitors);
                     let msg = HostToClientMessage::ApprovalResult { granted: true, reason: None, monitors };
                     alive = send_control(&mut sender, &mut channel, &msg).await;
+                    last_heard = Some(Instant::now());
                     if let Some(go) = &go_tx {
                         let _ = go.send(());
                     }
@@ -554,6 +568,9 @@ async fn run_session(mut stream: RelayedStream, shared: &Shared) {
                 let Ok(plain) = channel.open(&record) else {
                     break;
                 };
+                if last_heard.is_some() {
+                    last_heard = Some(Instant::now());
+                }
                 let Ok(msg) = decode_message::<ClientToHostMessage>(&plain) else {
                     break;
                 };
@@ -561,8 +578,20 @@ async fn run_session(mut stream: RelayedStream, shared: &Shared) {
                     break;
                 }
             }
-            _ = heartbeat.tick(), if decided_active => {
-                shared.gate.tick_heartbeat(Instant::now());
+            scheduled = heartbeat.tick(), if decided_active => {
+                let now = Instant::now();
+                shared.gate.tick_heartbeat(now);
+                // Un tic atrasado indica una pausa del proceso o del equipo: lo que llego entretanto
+                // puede no estar aun en la cola, asi que se concede una vuelta mas.
+                if scheduled.elapsed() >= HEARTBEAT_TICK {
+                    silence_check_from = now + HEARTBEAT_TICK;
+                }
+                if now >= silence_check_from
+                    && ctl_rx.is_empty()
+                    && last_heard.is_some_and(|t| now.duration_since(t) >= shared.operator_silence)
+                {
+                    break;
+                }
             }
         }
     }

@@ -24,7 +24,9 @@
 //!    `VideoStreamSealer` en streams unidireccionales, eventos `WTS_*`, sondeos del escritorio y
 //!    revalidacion cada [`Timings::revalidate`] (generacion vigente, sesion objetivo y SID).
 //! 6. Fin: aviso `SessionRevoked` al operador, `Stop` al agente (libera teclas y sale) y
-//!    `TerminateProcess` solo si no salio en [`Timings::agent_exit`].
+//!    `TerminateProcess` solo si no salio en [`Timings::agent_exit`]. Con el agente ya fuera, lanza
+//!    la restauracion del escritorio en la sesion del usuario, por si murio sin hacerla; tambien al
+//!    arrancar y cuando un usuario inicia sesion en Windows.
 //!
 //! Origen para el throttle: el relay no expone la IP del operador y la huella de sesion cambia en
 //! cada intento, mientras que el nombre lo elige el atacante. Se usa el valor fijo
@@ -34,6 +36,7 @@
 
 use std::future::Future;
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,12 +61,15 @@ use awawa_relay::{
 use tokio::io::{AsyncRead, AsyncWrite, WriteHalf};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 use crate::agent_pipe::{
     AgentFrame, AgentPipeServer, AgentToService, AgentVideo, ServiceToAgent, recv_from_agent,
     send_to_agent,
 };
 use crate::dpapi_store::VerifierFileStore;
+use crate::session_events::WTS_SESSION_LOGON;
 use crate::session_tracker::{SessionTracker, TrackerStep};
 use crate::unattended_auth::{
     ServiceAuthError, authenticate_unattended, begin_unattended_v2, current_status,
@@ -76,6 +82,8 @@ pub const THROTTLE_SOURCE: &str = "relay";
 /// Espera inicial y maxima entre reintentos de registro.
 pub const RETRY_MIN: Duration = Duration::from_secs(1);
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
+/// Espera maxima a que desaparezca un agente terminado a la fuerza, antes de restaurar el escritorio.
+const TERMINATED_WAIT: Duration = Duration::from_secs(1);
 /// Texto plano maximo por registro de control (cabecera 8 + etiqueta 16).
 pub const MAX_CONTROL_PLAINTEXT: usize = MAX_CTRL_FRAME - 24;
 
@@ -95,6 +103,9 @@ pub struct Timings {
     pub agent_exit: Duration,
     /// Plazo de cada escritura en la pipe.
     pub pipe_write: Duration,
+    /// Silencio del operador tras el que se da por desconectado (10 s): cubre al que se cae sin
+    /// avisar. El operador envia un `Ping` por segundo. Se revisa en cada revalidacion.
+    pub operator_silence: Duration,
 }
 
 impl Default for Timings {
@@ -106,6 +117,7 @@ impl Default for Timings {
             revalidate: Duration::from_secs(2),
             agent_exit: Duration::from_secs(5),
             pipe_write: Duration::from_secs(2),
+            operator_silence: Duration::from_secs(10),
         }
     }
 }
@@ -258,6 +270,9 @@ pub trait AgentPlatform: Send + 'static {
     fn session_user_sid(&mut self, session_id: u32) -> Option<String>;
     fn create_pipe(&mut self, user_sid: &str) -> io::Result<Self::Acceptor>;
     fn launch_agent(&mut self, session_id: u32, pipe_name: &str) -> Result<Self::Process, String>;
+    /// Lanza en la sesion la restauracion del escritorio que dejo un agente muerto, sin esperar el
+    /// resultado. Si no hay nada que restaurar, no hace nada.
+    fn launch_desktop_restore(&mut self, session_id: u32);
 }
 
 /// Plataforma real: pipe con DACL y `launch_session_agent` (solo como SYSTEM).
@@ -266,19 +281,36 @@ pub struct WindowsPlatform {
 }
 
 /// Agente real lanzado con `CreateProcessAsUserW`.
-pub struct WindowsAgent(Option<crate::agent_launcher::ProcessHandle>);
+pub struct WindowsAgent {
+    process: Option<crate::agent_launcher::ProcessHandle>,
+    /// Tras `terminate`, que consume `process`: para saber cuando sale de verdad.
+    terminated: Option<OwnedHandle>,
+}
 
 impl AgentProcess for WindowsAgent {
     fn pid(&self) -> u32 {
-        self.0.as_ref().map_or(0, |p| p.pid())
+        self.process.as_ref().map_or(0, |p| p.pid())
     }
 
     fn has_exited(&mut self) -> bool {
-        self.0.as_ref().is_none_or(|p| p.wait_exit(Duration::ZERO))
+        if let Some(process) = &self.process {
+            return process.wait_exit(Duration::ZERO);
+        }
+        self.terminated.as_ref().is_none_or(|handle| {
+            // SAFETY: manejador de proceso propio y valido, abierto con PROCESS_SYNCHRONIZE.
+            unsafe { WaitForSingleObject(HANDLE(handle.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+        })
     }
 
     fn terminate(&mut self) {
-        if let Some(process) = self.0.take() {
+        if let Some(process) = self.process.take() {
+            // SAFETY: `process` sigue abierto, asi que su PID no se pudo reutilizar; el manejador
+            // devuelto es propio y pasa a su unico dueno.
+            self.terminated = unsafe {
+                OpenProcess(PROCESS_SYNCHRONIZE, false, process.pid())
+                    .ok()
+                    .map(|handle| OwnedHandle::from_raw_handle(handle.0))
+            };
             crate::agent_launcher::terminate(process);
         }
     }
@@ -318,8 +350,19 @@ impl AgentPlatform for WindowsPlatform {
             &self.agent_exe,
             &["--pipe", pipe_name],
         )
-        .map(|p| WindowsAgent(Some(p)))
+        .map(|p| WindowsAgent {
+            process: Some(p),
+            terminated: None,
+        })
         .map_err(|e| e.to_string())
+    }
+
+    fn launch_desktop_restore(&mut self, session_id: u32) {
+        let _ = crate::agent_launcher::launch_session_agent(
+            session_id,
+            &self.agent_exe,
+            &["--restore-desktop"],
+        );
     }
 }
 
@@ -425,7 +468,34 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
                 true
             }
             // Sin sesion activa los eventos de Windows no producen transiciones.
-            Some(ServiceEvent::Wts { .. }) => false,
+            Some(ServiceEvent::Wts {
+                event_type,
+                session_id,
+            }) => {
+                self.restore_on_logon(event_type, session_id);
+                false
+            }
+        }
+    }
+
+    /// Un usuario inicio sesion en Windows: se recupera lo que dejara un agente que murio en su
+    /// sesion anterior (la transparencia queda en el perfil).
+    fn restore_on_logon(&mut self, event_type: u32, session_id: u32) {
+        if event_type == WTS_SESSION_LOGON {
+            self.platform.launch_desktop_restore(session_id);
+        }
+    }
+
+    /// Termino el agente, por si solo o a la fuerza: se lanza la restauracion del escritorio si la
+    /// sesion sigue siendo del mismo usuario.
+    async fn restore_desktop(&mut self, pinned: &Pinned, process: &mut P::Process) {
+        let deadline = tokio::time::Instant::now() + TERMINATED_WAIT;
+        while !process.has_exited() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sid = self.platform.session_user_sid(pinned.windows_session);
+        if sid.as_deref() == Some(pinned.user_sid.as_str()) {
+            self.platform.launch_desktop_restore(pinned.windows_session);
         }
     }
 
@@ -445,6 +515,10 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
         let Ok(id) = SessionId::parse(&self.target_id.to_string()) else {
             return;
         };
+        // Un agente anterior pudo morir con el servicio o con el equipo.
+        if let Some(session) = self.platform.active_console_session() {
+            self.platform.launch_desktop_restore(session);
+        }
         let mut backoff = RETRY_MIN;
         while !self.stopping {
             let registered = tokio::select! {
@@ -799,6 +873,7 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
                 drop(out);
                 if let Some(mut process) = process {
                     process.terminate();
+                    self.restore_desktop(&pinned, &mut process).await;
                 }
                 self.flush_writer(writer).await;
                 return;
@@ -836,6 +911,11 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
 
         let mut revalidate = tokio::time::interval(self.timings.revalidate);
         revalidate.tick().await;
+        // Ultimo mensaje autenticado del operador. Cuenta desde aqui: arrancar el agente puede tardar
+        // mas que el plazo.
+        let mut last_heard = Instant::now();
+        // El silencio no se declara antes de este instante (ver la revalidacion).
+        let mut silence_check_from = last_heard;
         let mut exit = if alive { None } else { Some(OPERATOR_GONE) };
         while exit.is_none() {
             tokio::select! {
@@ -845,7 +925,10 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
                         .and_then(|plain| decode_message::<ClientToHostMessage>(&plain).ok());
                     exit = match msg {
                         None | Some(ClientToHostMessage::Disconnect { .. }) => Some(OPERATOR_GONE),
-                        Some(msg) => self.operator_message(msg, &mut out, &mut pipe_write).await,
+                        Some(msg) => {
+                            last_heard = Instant::now();
+                            self.operator_message(msg, &mut out, &mut pipe_write).await
+                        }
                     };
                 }
                 frame = agent_rx.messages.recv() => {
@@ -856,7 +939,10 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
                 }
                 event = self.events.recv() => {
                     let step = match event {
-                        Some(ServiceEvent::Wts { event_type, session_id }) => self.tracker.on_wts_event(event_type, session_id),
+                        Some(ServiceEvent::Wts { event_type, session_id }) => {
+                            self.restore_on_logon(event_type, session_id);
+                            self.tracker.on_wts_event(event_type, session_id)
+                        }
                         None | Some(ServiceEvent::Stop) => {
                             self.stopping = true;
                             self.tracker.stop()
@@ -864,7 +950,13 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
                     };
                     exit = self.apply_step(step, &pinned, &mut out, &mut pipe_write, &video_allowed).await;
                 }
-                _ = revalidate.tick() => {
+                scheduled = revalidate.tick() => {
+                    let now = Instant::now();
+                    // Un tic atrasado indica una pausa del proceso o del equipo: lo que llego
+                    // entretanto puede no estar aun en la cola, asi que se concede una vuelta mas.
+                    if scheduled.elapsed() >= self.timings.revalidate {
+                        silence_check_from = now + self.timings.revalidate;
+                    }
                     let auth = self.auth.clone();
                     let status = tokio::task::spawn_blocking(move || {
                         auth.lock().unwrap_or_else(|p| p.into_inner()).current_status()
@@ -880,6 +972,14 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
                         }
                     }
                     exit = self.apply_step(step, &pinned, &mut out, &mut pipe_write, &video_allowed).await;
+                    // Los motivos de la revalidacion mandan sobre el silencio del operador.
+                    if exit.is_none()
+                        && now >= silence_check_from
+                        && ctl_rx.is_empty()
+                        && now.duration_since(last_heard) >= self.timings.operator_silence
+                    {
+                        exit = Some(OPERATOR_GONE);
+                    }
                 }
                 Some(()) = agent_rx.keyframe_needed.recv() => {
                     if !self.to_agent(&mut pipe_write, &ServiceToAgent::KeyframeRequest).await {
@@ -938,6 +1038,7 @@ impl<A: ServiceAuth, P: AgentPlatform> UnattendedService<A, P> {
             reason,
         )
         .await;
+        self.restore_desktop(&pinned, &mut process).await;
         reader.abort();
         self.flush_writer(writer).await;
     }

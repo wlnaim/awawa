@@ -31,12 +31,13 @@ use awawa_protocol::{
     ClientToHostMessage, DisconnectReason, HandshakeError, HostAuthReply, HostToClientMessage,
     MAX_CTRL_FRAME, MonitorDescriptor, OperatorConnectionRequest, OperatorHandshake,
     OperatorSession, OperatorUnattendedHandshake, OperatorUnattendedV2Handshake, PakeHelloReply,
-    RemoteInputCommand, SecureChannel, UnattendedChannelError, UnattendedHelloReply,
+    RemoteInputCommand, SasCode, SecureChannel, UnattendedChannelError, UnattendedHelloReply,
     UnattendedPakeReply, VIDEO_RECORD_PREFIX_LEN, VIDEO_STREAM_PREAMBLE_LEN, VideoOpener,
     VideoPacketHeader, decode_message, encode_message,
 };
 use awawa_relay::{
-    ClientError, RelayClient, RelayCredential, RelayError, RelayedSender, VideoStreams,
+    ClientError, RelayClient, RelayCredential, RelayError, RelayedSender, RelayedStream,
+    VideoStreams,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -48,6 +49,10 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Periodo del `Ping` (el host corta la entrada tras 3 s sin `Ping`).
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Espera maxima, al soltar la sesion, a que el aviso de desconexion salga.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Tiempo que se cede, al cancelar antes de tener sesion, para que salga el cierre QUIC.
+const CANCEL_FLUSH: Duration = Duration::from_millis(50);
 /// Texto plano maximo por registro de control (cabecera 8 + etiqueta 16 dentro de la trama).
 pub const MAX_CONTROL_PLAINTEXT: usize = MAX_CTRL_FRAME - 24;
 
@@ -122,6 +127,8 @@ enum Command {
 pub struct OperatorNet {
     events: std_mpsc::Receiver<NetEvent>,
     commands: mpsc::UnboundedSender<Command>,
+    /// Se desconecta cuando la tarea de red termina, sea cual sea el motivo (incluido un panico).
+    done: std_mpsc::Receiver<()>,
     runtime: Option<Runtime>,
 }
 
@@ -143,6 +150,7 @@ impl OperatorNet {
     pub fn start(config: OperatorNetConfig) -> Self {
         let (events_tx, events) = std_mpsc::channel();
         let (commands, commands_rx) = mpsc::unbounded_channel();
+        let (done_tx, done) = std_mpsc::channel();
         let emitter = Emitter {
             events: events_tx,
             wake: config.wake.clone(),
@@ -155,6 +163,7 @@ impl OperatorNet {
         let runtime = match runtime {
             Ok(runtime) => {
                 runtime.spawn(async move {
+                    let _done: std_mpsc::Sender<()> = done_tx;
                     let reason = run(config, commands_rx, &emitter).await;
                     if let Some(reason) = reason {
                         emitter.emit(NetEvent::Disconnected { reason });
@@ -172,6 +181,7 @@ impl OperatorNet {
         Self {
             events,
             commands,
+            done,
             runtime,
         }
     }
@@ -180,10 +190,12 @@ impl OperatorNet {
     pub fn failed(reason: String) -> Self {
         let (events_tx, events) = std_mpsc::channel();
         let (commands, _) = mpsc::unbounded_channel();
+        let (_, done) = std_mpsc::channel();
         let _ = events_tx.send(NetEvent::Disconnected { reason });
         Self {
             events,
             commands,
+            done,
             runtime: None,
         }
     }
@@ -205,7 +217,10 @@ impl Drop for OperatorNet {
     fn drop(&mut self) {
         let _ = self.commands.send(Command::Disconnect);
         if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_timeout(Duration::from_secs(2));
+            // Apagar el runtime descarta la tarea de red en su siguiente pausa: antes se espera a
+            // que haya enviado el aviso. Despues ya no se espera a nadie (p. ej. a un KDF en curso).
+            let _ = self.done.recv_timeout(CLOSE_TIMEOUT);
+            runtime.shutdown_background();
         }
     }
 }
@@ -368,6 +383,124 @@ async fn unattended_v2_handshake(
     })
 }
 
+/// Canal con el host tras un handshake valido. La huella solo existe en modo desatendido.
+type Established = (
+    RelayedStream,
+    SasCode,
+    SecureChannel,
+    VideoOpener,
+    Option<[u8; 8]>,
+);
+
+/// Conecta con el relay y completa el handshake. `Err` lleva el motivo de cierre para la UI.
+async fn establish(
+    client: &RelayClient,
+    request: OperatorConnectionRequest,
+    mode: OperatorAuthMode,
+    password: Box<dyn std::ops::Deref<Target = String> + Send>,
+) -> Result<Established, String> {
+    let mut stream = match timeout(
+        CONNECT_TIMEOUT,
+        client.connect_operator(request.target_session_id),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(relay_error_text(&e)),
+        Err(_) => return Err("El relay no respondio a tiempo.".to_string()),
+    };
+
+    // Handshake: la contrasena solo entra al handshake y se borra al terminar este bloque.
+    let (sas, channel, video, fingerprint) = match mode {
+        OperatorAuthMode::UnattendedV1 { host_key: key } => {
+            match unattended_handshake(&mut stream, &request, password, &key).await {
+                Ok(session) => (
+                    session.sas,
+                    session.channel,
+                    session.video,
+                    Some(session.fingerprint),
+                ),
+                Err(reason) => return Err(reason),
+            }
+        }
+        OperatorAuthMode::UnattendedV2 { kdf } => {
+            match unattended_v2_handshake(&mut stream, &request, password, kdf).await {
+                Ok(session) => (
+                    session.sas,
+                    session.channel,
+                    session.video,
+                    Some(session.fingerprint),
+                ),
+                Err(reason) => return Err(reason),
+            }
+        }
+        OperatorAuthMode::OnDemand => {
+            let session = {
+                let (handshake, hello) = match OperatorHandshake::start(&request, &password) {
+                    Ok(pair) => pair,
+                    Err(_) => return Err("Contrasena invalida.".to_string()),
+                };
+                drop(password);
+                let Ok(hello) = encode_message(&hello) else {
+                    return Err("No se pudo preparar la solicitud.".to_string());
+                };
+                if stream.send_frame(&hello).await.is_err() {
+                    return Err("El cliente cerro la conexion.".to_string());
+                }
+                let reply = match recv_step(&mut stream).await {
+                    Ok(bytes) => match decode_message::<PakeHelloReply>(&bytes) {
+                        Ok(reply) => reply,
+                        Err(_) => return Err(INVALID_REPLY.to_string()),
+                    },
+                    Err(e) => return Err(e),
+                };
+                let (verdict, confirm) = match handshake.handle_hello_reply(&reply) {
+                    Ok(pair) => pair,
+                    Err(HandshakeError::UnsupportedProtocolVersion { supported }) => {
+                        return Err(format!(
+                            "El cliente usa otra version del protocolo ({supported})."
+                        ));
+                    }
+                    Err(_) => return Err(INVALID_REPLY.to_string()),
+                };
+                let Ok(confirm) = encode_message(&confirm) else {
+                    return Err("No se pudo preparar la confirmacion.".to_string());
+                };
+                if stream.send_frame(&confirm).await.is_err() {
+                    return Err("El cliente cerro la conexion.".to_string());
+                }
+                let reply = match recv_step(&mut stream).await {
+                    Ok(bytes) => match decode_message::<HostAuthReply>(&bytes) {
+                        Ok(reply) => reply,
+                        Err(_) => return Err(INVALID_REPLY.to_string()),
+                    },
+                    Err(e) => return Err(e),
+                };
+                match verdict.finish(&reply) {
+                    Ok(session) => session,
+                    Err(HandshakeError::Rejected { .. }) => {
+                        return Err("ID o contrasena incorrectos.".to_string());
+                    }
+                    Err(_) => return Err("El cliente no pudo demostrar la clave.".to_string()),
+                }
+            };
+            let OperatorSession {
+                sas,
+                channel,
+                video,
+            } = session;
+            (sas, channel, video, None)
+        }
+    };
+    Ok((stream, sas, channel, video, fingerprint))
+}
+
+/// Espera la orden de desconectar (o el cierre del canal). Descarta la entrada: sin sesion
+/// aprobada no se envia.
+async fn cancelled(commands: &mut mpsc::UnboundedReceiver<Command>) {
+    while let Some(Command::Input(_)) = commands.recv().await {}
+}
+
 /// Devuelve el motivo de cierre para la UI, o `None` si ya se informo (rechazo o revocacion).
 async fn run(
     config: OperatorNetConfig,
@@ -387,99 +520,18 @@ async fn run(
         Ok(client) => client,
         Err(e) => return Some(relay_error_text(&e)),
     };
-    let mut stream = match timeout(
-        CONNECT_TIMEOUT,
-        client.connect_operator(request.target_session_id),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Some(relay_error_text(&e)),
-        Err(_) => return Some("El relay no respondio a tiempo.".to_string()),
-    };
-
-    // Handshake: la contrasena solo entra al handshake y se borra al terminar este bloque.
     let unattended = !matches!(mode, OperatorAuthMode::OnDemand);
-    let (sas, mut channel, video, fingerprint) = match mode {
-        OperatorAuthMode::UnattendedV1 { host_key: key } => {
-            match unattended_handshake(&mut stream, &request, password, &key).await {
-                Ok(session) => (
-                    session.sas,
-                    session.channel,
-                    session.video,
-                    Some(session.fingerprint),
-                ),
-                Err(reason) => return Some(reason),
-            }
+    let established = tokio::select! {
+        established = establish(&client, request, mode, password) => established,
+        () = cancelled(&mut commands) => {
+            client.close();
+            tokio::time::sleep(CANCEL_FLUSH).await;
+            return None;
         }
-        OperatorAuthMode::UnattendedV2 { kdf } => {
-            match unattended_v2_handshake(&mut stream, &request, password, kdf).await {
-                Ok(session) => (
-                    session.sas,
-                    session.channel,
-                    session.video,
-                    Some(session.fingerprint),
-                ),
-                Err(reason) => return Some(reason),
-            }
-        }
-        OperatorAuthMode::OnDemand => {
-            let session = {
-                let (handshake, hello) = match OperatorHandshake::start(&request, &password) {
-                    Ok(pair) => pair,
-                    Err(_) => return Some("Contrasena invalida.".to_string()),
-                };
-                drop(password);
-                let Ok(hello) = encode_message(&hello) else {
-                    return Some("No se pudo preparar la solicitud.".to_string());
-                };
-                if stream.send_frame(&hello).await.is_err() {
-                    return Some("El cliente cerro la conexion.".to_string());
-                }
-                let reply = match recv_step(&mut stream).await {
-                    Ok(bytes) => match decode_message::<PakeHelloReply>(&bytes) {
-                        Ok(reply) => reply,
-                        Err(_) => return Some(INVALID_REPLY.to_string()),
-                    },
-                    Err(e) => return Some(e),
-                };
-                let (verdict, confirm) = match handshake.handle_hello_reply(&reply) {
-                    Ok(pair) => pair,
-                    Err(HandshakeError::UnsupportedProtocolVersion { supported }) => {
-                        return Some(format!(
-                            "El cliente usa otra version del protocolo ({supported})."
-                        ));
-                    }
-                    Err(_) => return Some(INVALID_REPLY.to_string()),
-                };
-                let Ok(confirm) = encode_message(&confirm) else {
-                    return Some("No se pudo preparar la confirmacion.".to_string());
-                };
-                if stream.send_frame(&confirm).await.is_err() {
-                    return Some("El cliente cerro la conexion.".to_string());
-                }
-                let reply = match recv_step(&mut stream).await {
-                    Ok(bytes) => match decode_message::<HostAuthReply>(&bytes) {
-                        Ok(reply) => reply,
-                        Err(_) => return Some(INVALID_REPLY.to_string()),
-                    },
-                    Err(e) => return Some(e),
-                };
-                match verdict.finish(&reply) {
-                    Ok(session) => session,
-                    Err(HandshakeError::Rejected { .. }) => {
-                        return Some("ID o contrasena incorrectos.".to_string());
-                    }
-                    Err(_) => return Some("El cliente no pudo demostrar la clave.".to_string()),
-                }
-            };
-            let OperatorSession {
-                sas,
-                channel,
-                video,
-            } = session;
-            (sas, channel, video, None)
-        }
+    };
+    let (stream, sas, mut channel, video, fingerprint) = match established {
+        Ok(established) => established,
+        Err(reason) => return Some(reason),
     };
     if let Some(fingerprint) = fingerprint {
         emitter.emit(NetEvent::UnattendedGranted { fingerprint });

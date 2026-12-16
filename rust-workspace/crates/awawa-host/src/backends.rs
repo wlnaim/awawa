@@ -8,6 +8,7 @@ use awawa_protocol::{
     ApprovedActiveSession, DesktopSessionMonitor, HostToClientMessage, InputDesktopKind,
     MonitorDescriptor, RemoteInputCommand, SessionRevocation,
 };
+use capture_win::desktop_tuning::DesktopTuning;
 use capture_win::{
     CaptureError, ConsentGatedCapturer, CursorShapeChange, DesktopCaptureBackend, TileEncoder,
     cursor_shape_to_bgra,
@@ -57,17 +58,21 @@ pub struct CaptureSource<B: DesktopCaptureBackend> {
     capturer: ConsentGatedCapturer<B>,
     encoder: TileEncoder,
     probe: fn() -> InputDesktopKind,
+    /// Al soltar la fuente se restaura el escritorio.
+    _tuning: DesktopTuning,
 }
 
 impl<B: DesktopCaptureBackend> CaptureSource<B> {
     pub fn new(
         capturer: ConsentGatedCapturer<B>,
         probe: fn() -> InputDesktopKind,
+        tuning: DesktopTuning,
     ) -> Result<Self, String> {
         Ok(Self {
             capturer,
             encoder: TileEncoder::new().map_err(|e| format!("{e:?}"))?,
             probe,
+            _tuning: tuning,
         })
     }
 }

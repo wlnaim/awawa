@@ -14,6 +14,9 @@
 //!   (`host-relay.secret`).
 //!
 //! Sin esos argumentos (o si no son validos) el host no se conecta y lo indica en la ventana.
+//!
+//! `awawa-host --restore-desktop` (entrada `RunOnce` que crea el propio host) devuelve el escritorio
+//! que dejo optimizado un host que murio en plena sesion y sale, sin ventana ni red.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
@@ -41,12 +44,13 @@ use std::sync::Arc;
 
 use awawa_relay::{RelayCredential, read_secret_file};
 use capture_win::ConsentGatedCapturer;
+use capture_win::desktop_tuning::{self, LogonRecovery};
 use input_win::{ProtectedWindowGuard, windows_input_dispatcher};
 
 use crate::app::HostApp;
 use crate::backends::{CaptureSource, probe_input_desktop, protected_window_focused};
 use crate::gate::SessionGate;
-use crate::net::{HostNet, HostNetConfig, VideoSource, VideoSourceFactory};
+use crate::net::{HostNet, HostNetConfig, OPERATOR_SILENCE_LIMIT, VideoSource, VideoSourceFactory};
 use crate::transport::{DisconnectedTransport, HostTransport, RelayTransport};
 
 const USAGE: &str = "Uso: awawa-host --relay <host:puerto> --relay-secret <archivo>";
@@ -113,7 +117,9 @@ fn connect_relay(
                 format!("{e:?}")
             }
         })?;
-        let source = CaptureSource::new(capturer, probe_input_desktop)?;
+        // Antes del primer fotograma; nunca falla.
+        let tuning = desktop_tuning::optimize(LogonRecovery::RunOnce);
+        let source = CaptureSource::new(capturer, probe_input_desktop, tuning)?;
         Ok(Box::new(source) as Box<dyn VideoSource>)
     });
     let focus_guard = guard.clone();
@@ -123,6 +129,7 @@ fn connect_relay(
         gate: gate.clone(),
         video,
         keyboard_blocked: Arc::new(move || protected_window_focused(&focus_guard)),
+        operator_silence: OPERATOR_SILENCE_LIMIT,
         wake,
     })?;
     Ok(Box::new(RelayTransport::new(net)))
@@ -308,34 +315,53 @@ fn run_ui() -> Result<(), UiFailure> {
     with_native_fallback(graphics, || native::run(&args))
 }
 
-fn main() -> eframe::Result {
-    use awawa_diag::{Config, Mode, Product, Stage};
+/// Ejecuta la interfaz y clasifica como termino. El escritorio se restaura en cuanto termina, antes
+/// de cualquier dialogo: cubre el cierre de la ventana en plena sesion, los errores y los panicos.
+fn run_to_exit(
+    ui: impl FnOnce() -> Result<(), UiFailure> + std::panic::UnwindSafe,
+    dialog: impl Fn(&str, &str),
+) -> eframe::Result {
+    use awawa_diag::Stage;
 
-    awawa_diag::init(Config {
-        product: Product::Host,
-        version: env!("CARGO_PKG_VERSION"),
-        mode: Mode::Full,
-        trail_dir: None,
-    });
-    awawa_diag::stage(Stage::GuiInit);
-    // `run_ui` es una funcion sin estado compartido: no necesita `AssertUnwindSafe`.
-    match std::panic::catch_unwind(run_ui) {
+    let result = std::panic::catch_unwind(ui);
+    desktop_tuning::shutdown();
+    match result {
         Ok(Ok(())) => {
             awawa_diag::finish();
             Ok(())
         }
         Ok(Err(failure)) => {
             let code = awawa_diag::fatal(Stage::GuiInit, &failure.cause);
-            awawa_diag::show_fatal_dialog(&gui_failure_text(&failure.cause), &code);
+            dialog(&gui_failure_text(&failure.cause), &code);
             awawa_diag::finish();
             Err(failure.error)
         }
         Err(panic) => {
             // El gancho de panico del crate ya registro el `fatal`; el codigo de salida no cambia.
-            awawa_diag::show_fatal_dialog(GUI_PANIC_TEXT, &awawa_diag::code());
+            dialog(GUI_PANIC_TEXT, &awawa_diag::code());
             std::panic::resume_unwind(panic)
         }
     }
+}
+
+fn main() -> eframe::Result {
+    use awawa_diag::{Config, Mode, Product, Stage};
+
+    if std::env::args().skip(1).eq(["--restore-desktop"]) {
+        desktop_tuning::restore_desktop(LogonRecovery::RunOnce);
+        return Ok(());
+    }
+    awawa_diag::init(Config {
+        product: Product::Host,
+        version: env!("CARGO_PKG_VERSION"),
+        mode: Mode::Full,
+        trail_dir: None,
+    });
+    // Lo que haya dejado un host anterior que murio en plena sesion.
+    desktop_tuning::recover();
+    awawa_diag::stage(Stage::GuiInit);
+    // `run_ui` es una funcion sin estado compartido: no necesita `AssertUnwindSafe`.
+    run_to_exit(run_ui, awawa_diag::show_fatal_dialog)
 }
 
 #[cfg(test)]
@@ -536,6 +562,71 @@ mod tests {
             let fallo = resultado.expect_err("debe fallar");
             assert_eq!(fallo.cause, error_de_creacion("se cayo").to_string());
         }
+    }
+
+    /// Cada salida de `main` en un proceso hijo (este mismo ejecutable de pruebas) que sale de verdad
+    /// por `run_to_exit` con el escritorio optimizado desde otro hilo. El escritorio es simulado.
+    #[test]
+    fn cada_salida_restaura_el_escritorio_antes_de_cualquier_dialogo() {
+        const CASE: &str = "AWAWA_PRUEBA_SALIDA";
+        const DIR: &str = "AWAWA_PRUEBA_CARPETA";
+        if let (Ok(case), Some(dir)) = (std::env::var(CASE), std::env::var_os(DIR)) {
+            exit_with_live_tuning(&case, &PathBuf::from(dir));
+        }
+        for (case, code, dialog) in [("fin", 0, false), ("error", 1, true), ("panico", 101, true)] {
+            let dir =
+                std::env::temp_dir().join(format!("host-salida-{case}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("tests::cada_salida_restaura_el_escritorio_antes_de_cualquier_dialogo")
+                .envs([(CASE, case.as_ref()), (DIR, dir.as_os_str())])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(code), "{case}: {output:?}");
+            let log = std::fs::read_to_string(dir.join("registro.txt")).unwrap();
+            let (before, after) = log.split_once("dialogo").unwrap_or((&log, ""));
+            assert_eq!(log.contains("dialogo"), dialog, "{case}");
+            assert!(before.contains("fondo quitado"), "{case}: {log}");
+            assert!(before.contains("fondo repuesto"), "{case}: {log}");
+            assert!(before.contains("transparencia Number(1)"), "{case}: {log}");
+            assert_eq!(after.trim(), "", "{case}");
+            assert!(!dir.join("Awawa").exists(), "{case}: quedo el archivo");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    fn exit_with_live_tuning(case: &str, dir: &std::path::Path) -> ! {
+        desktop_tuning::install_simulated(dir);
+        let (ready, applied) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _tuning = desktop_tuning::optimize(LogonRecovery::RunOnce);
+            ready.send(()).unwrap();
+            loop {
+                std::thread::park();
+            }
+        });
+        applied.recv().unwrap();
+        let case = case.to_string();
+        let ui = move || match case.as_str() {
+            "fin" => Ok(()),
+            "error" => Err(UiFailure {
+                error: error_de_creacion("se cayo"),
+                cause: "se cayo".to_string(),
+                before_app: false,
+            }),
+            _ => panic!("panico de prueba"),
+        };
+        let result = run_to_exit(ui, |_, _| {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("registro.txt"))
+                .unwrap();
+            std::io::Write::write_all(&mut log, b"dialogo\n").unwrap();
+        });
+        // Como la salida de `main`: 1 con error. El panico ya salio por `resume_unwind`.
+        std::process::exit(i32::from(result.is_err()))
     }
 
     #[test]

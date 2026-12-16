@@ -35,6 +35,7 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 awawa-relay = { path = "../awawa-relay", features = ["test-support"] }
+capture-win = { path = "../capture-win", features = ["test-support"] }
 
 [build-dependencies]
 embed-resource.workspace = true

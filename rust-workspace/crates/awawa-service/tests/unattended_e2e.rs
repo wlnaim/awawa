@@ -33,7 +33,7 @@ use awawa_protocol::unattended::{
 };
 use awawa_protocol::unattended_channel::{SigningKey, VerifyingKey};
 use awawa_protocol::{
-    ClientToHostMessage, HostToClientMessage, KeyState, MonitorDescriptor,
+    ClientToHostMessage, DisconnectReason, HostToClientMessage, KeyState, MonitorDescriptor,
     OperatorUnattendedHandshake, OperatorUnattendedSession, OperatorUnattendedV2Handshake,
     PakeRejectReason, PendingPakeAttempt, ServiceHelloRejection, ServicePakeOutcome, SessionId,
     UnattendedChannelError, UnattendedHello, UnattendedHelloReply, UnattendedPakeConfirm,
@@ -50,7 +50,7 @@ use awawa_service::agent_pipe::{
 };
 use awawa_service::session_events::{
     WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
-    WTS_SESSION_LOGOFF, WTS_SESSION_UNLOCK,
+    WTS_SESSION_LOGOFF, WTS_SESSION_LOGON, WTS_SESSION_UNLOCK,
 };
 use awawa_service::unattended_net::{
     AgentPlatform, AgentProcess, MAX_CONTROL_PLAINTEXT, PipeAcceptor, ServiceAuth, ServiceEvent,
@@ -169,6 +169,10 @@ struct PlatformState {
     sid: Arc<Mutex<String>>,
     pipe_sids: Arc<Mutex<Vec<String>>>,
     wrong_client_pid: Arc<AtomicBool>,
+    /// Sesiones en las que se lanzo la restauracion del escritorio.
+    restores: Arc<Mutex<Vec<u32>>>,
+    /// `TerminateProcess` no surte efecto de inmediato: sale cuando lo diga la prueba.
+    slow_termination: Arc<AtomicBool>,
 }
 
 struct SimPlatform {
@@ -199,6 +203,7 @@ struct SimProcess {
     pid: u32,
     exited: Arc<AtomicBool>,
     terminated: Arc<AtomicBool>,
+    slow_termination: Arc<AtomicBool>,
 }
 
 impl AgentProcess for SimProcess {
@@ -210,7 +215,9 @@ impl AgentProcess for SimProcess {
     }
     fn terminate(&mut self) {
         self.terminated.store(true, Ordering::SeqCst);
-        self.exited.store(true, Ordering::SeqCst);
+        if !self.slow_termination.load(Ordering::SeqCst) {
+            self.exited.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -260,7 +267,11 @@ impl AgentPlatform for SimPlatform {
             pid,
             exited,
             terminated,
+            slow_termination: self.state.slow_termination.clone(),
         })
+    }
+    fn launch_desktop_restore(&mut self, session: u32) {
+        self.state.restores.lock().unwrap().push(session);
     }
 }
 
@@ -292,7 +303,14 @@ fn monitors() -> Vec<MonitorDescriptor> {
     }]
 }
 
+/// Plazo de silencio holgado: los operadores simulados no envian `Ping`.
+const NO_SILENCE_LIMIT: Duration = Duration::from_secs(120);
+
 async fn start() -> Harness {
+    start_with(NO_SILENCE_LIMIT).await
+}
+
+async fn start_with(operator_silence: Duration) -> Harness {
     let identity = RelayIdentity::generate().unwrap();
     let verifier = RelayAuthVerifier::from_password_for_tests(RELAY_PW).unwrap();
     let relay_cred = RelayCredential::for_tests(RELAY_PW);
@@ -323,6 +341,8 @@ async fn start() -> Harness {
         sid: Arc::new(Mutex::new(USER_SID.to_string())),
         pipe_sids: Arc::new(Mutex::new(Vec::new())),
         wrong_client_pid: Arc::new(AtomicBool::new(false)),
+        restores: Arc::default(),
+        slow_termination: Arc::default(),
     };
     let (agents_tx, agents) = mpsc::unbounded_channel();
     let platform = SimPlatform {
@@ -340,6 +360,7 @@ async fn start() -> Harness {
         revalidate: Duration::from_millis(100),
         agent_exit: Duration::from_millis(400),
         pipe_write: STEP,
+        operator_silence,
     };
     let service = UnattendedService::new(
         TARGET,
@@ -382,6 +403,22 @@ impl Harness {
 
     fn audit_lines(&self) -> Vec<String> {
         self.audit.lock().unwrap().lines.clone()
+    }
+
+    /// Restauraciones del escritorio lanzadas desde la ultima consulta.
+    fn take_restores(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.state.restores.lock().unwrap())
+    }
+
+    async fn wait_restores(&self) -> Vec<u32> {
+        let deadline = Instant::now() + STEP;
+        loop {
+            let restores = self.take_restores();
+            if !restores.is_empty() || Instant::now() >= deadline {
+                return restores;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Conecta un operador y recorre el handshake. Devuelve la sesion o el error del canal y la
@@ -977,6 +1014,99 @@ async fn fila_parada_del_servicio_y_terminate_tras_plazo() {
     assert_eq!(count(&h.audit_lines(), "service_stopping"), 1);
 }
 
+/// Al terminar la sesion se lanza la restauracion del escritorio en la sesion fijada, una vez que el
+/// agente ya no esta: salida ordenada, caida y agente que nunca llego a arrancar.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn el_fin_del_agente_lanza_la_restauracion_del_escritorio() {
+    let mut h = start().await;
+    h.wait_registered().await;
+    h.take_restores();
+
+    // Salida ordenada.
+    let (op, mut agent) = h.session().await;
+    assert_eq!(
+        h.take_restores(),
+        [0u32; 0],
+        "con el agente vivo no se lanza"
+    );
+    drop(op);
+    agent.obey_stop().await;
+    assert_eq!(h.wait_restores().await, [WIN_SESSION]);
+
+    // Caida: el proceso desaparece y la pipe se cierra.
+    let (_op, agent) = h.session().await;
+    agent.exited.store(true, Ordering::SeqCst);
+    drop(agent);
+    assert_eq!(h.wait_restores().await, [WIN_SESSION]);
+
+    // El agente no llega a iniciar la sesion.
+    h.state.wrong_client_pid.store(true, Ordering::SeqCst);
+    let _op = h.operator(&h.key.clone(), PW).await;
+    assert_eq!(h.wait_restores().await, [WIN_SESSION]);
+}
+
+/// Agente terminado a la fuerza: la restauracion espera a que el proceso desaparezca, 1 s como
+/// maximo (mientras viva, el escritorio sigue siendo suyo).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tras_terminar_a_la_fuerza_la_restauracion_espera_a_que_salga() {
+    for exits in [true, false] {
+        let mut h = start().await;
+        h.state.slow_termination.store(true, Ordering::SeqCst);
+        let (op, agent) = h.session().await;
+        h.take_restores();
+        drop(op);
+        let deadline = Instant::now() + STEP;
+        while !agent.terminated.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "sin TerminateProcess");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let terminated = Instant::now();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(h.take_restores(), [0u32; 0], "el proceso aun no salio");
+        if exits {
+            agent.exited.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(h.wait_restores().await, [WIN_SESSION]);
+        let elapsed = terminated.elapsed();
+        let full_wait = elapsed >= Duration::from_millis(900);
+        assert_eq!(full_wait, !exits, "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+    }
+}
+
+/// Si la sesion de Windows paso a otro usuario no se lanza nada en ella.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn con_otro_usuario_en_la_sesion_no_se_lanza_la_restauracion() {
+    let mut h = start().await;
+    let (mut op, mut agent) = h.session().await;
+    h.take_restores();
+    *h.state.sid.lock().unwrap() = "S-1-5-21-1-2-3-2002".to_string();
+    assert!(revoked(&mut op).await.contains("autenticarse otra vez"));
+    agent.obey_stop().await;
+    h.wait_registered().await;
+    assert_eq!(h.take_restores(), [0u32; 0]);
+}
+
+/// Al arrancar el servicio con un usuario presente y con cada inicio de sesion de Windows, haya o no
+/// una sesion remota activa. Los demas eventos no lanzan nada.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn el_arranque_y_el_inicio_de_sesion_de_windows_lanzan_la_restauracion() {
+    let mut h = start().await;
+    h.wait_registered().await;
+    assert_eq!(h.take_restores(), [WIN_SESSION], "arranque del servicio");
+    let wts = |event_type, session_id| ServiceEvent::Wts {
+        event_type,
+        session_id,
+    };
+    h.events.send(wts(WTS_SESSION_UNLOCK, 7)).unwrap();
+    h.events.send(wts(WTS_SESSION_LOGON, 8)).unwrap();
+    assert_eq!(h.wait_restores().await, [8], "sin sesion remota");
+    let (_op, _agent) = h.session().await;
+    h.events.send(wts(WTS_SESSION_UNLOCK, 7)).unwrap();
+    h.events.send(wts(WTS_SESSION_LOGON, 9)).unwrap();
+    assert_eq!(h.wait_restores().await, [9], "con sesion remota");
+}
+
 /// La pipe la abrio otro proceso (PID distinto del lanzado): no hay sesion y el agente propio se
 /// termina. Sin consola autorizable: rechazo generico sin llamar al autenticador.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1163,6 +1293,71 @@ async fn operador_que_no_lee_no_bloquea_la_parada() {
     assert!(stop_at.lock().unwrap().is_some(), "el agente recibio Stop");
     let lines = h.audit_lines();
     assert_eq!(count(&lines, "service_stopping"), 1, "{lines:?}");
+    assert_eq!(count(&lines, "operator_disconnected"), 0, "{lines:?}");
+}
+
+const TEST_SILENCE: Duration = Duration::from_millis(1000);
+/// Cota del fin por silencio: plazo + revalidacion del arnes (100 ms) + margen del planificador.
+const SILENCE_BOUND: Duration = Duration::from_millis(1000 + 100 + 500);
+
+/// Con `Ping` la sesion sigue mas alla del plazo de silencio; al callar termina, ni antes del plazo
+/// ni mucho despues, como desconexion del operador.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operador_en_silencio_termina_tras_el_plazo_y_con_ping_sigue() {
+    let mut h = start_with(TEST_SILENCE).await;
+    let (mut op, agent) = h.session().await;
+    let (_w, stop_at) = drain_agent(agent);
+    let started = Instant::now();
+    let (mut sent, mut received) = (started, started);
+    let mut seq = 0;
+    while started.elapsed() < TEST_SILENCE * 3 {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(stop_at.lock().unwrap().is_none(), "con Ping debe seguir");
+        seq += 1;
+        sent = Instant::now();
+        op.send(&ClientToHostMessage::Ping {
+            seq,
+            client_mono_us: 0,
+        })
+        .await;
+        assert!(matches!(op.ctl().await, HostToClientMessage::Pong { .. }));
+        received = Instant::now();
+    }
+    while stop_at.lock().unwrap().is_none() {
+        assert!(received.elapsed() < SILENCE_BOUND, "la sesion no termino");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let ended = stop_at.lock().unwrap().unwrap().duration_since(sent);
+    println!("plazo {TEST_SILENCE:?}: Stop al agente a los {ended:?}");
+    assert!(ended >= TEST_SILENCE, "termino antes del plazo: {ended:?}");
+    h.wait_registered().await;
+    assert_eq!(count(&h.audit_lines(), "operator_disconnected"), 1);
+}
+
+/// Si en la misma revalidacion coinciden el silencio y el cambio de contrasena, manda el segundo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn la_revocacion_manda_sobre_el_silencio_del_operador() {
+    // Plazo cero: la primera revalidacion ya ve al operador en silencio.
+    let mut h = start_with(Duration::ZERO).await;
+    let mut op = h.operator(&h.key.clone(), PW).await;
+    let mut agent = Agent::new(timeout(STEP, h.agents.recv()).await.unwrap().unwrap());
+    h.auth
+        .lock()
+        .unwrap()
+        .inner
+        .credentials_mut()
+        .rotate("Otra-Clave-Desatendida-1", &FastKdf)
+        .unwrap();
+    agent
+        .send(AgentToService::Started {
+            monitors: monitors(),
+        })
+        .await;
+    assert!(revoked(&mut op).await.contains("revocada"));
+    agent.obey_stop().await;
+    h.wait_registered().await;
+    let lines = h.audit_lines();
+    assert_eq!(count(&lines, "credential_revoked"), 1, "{lines:?}");
     assert_eq!(count(&lines, "operator_disconnected"), 0, "{lines:?}");
 }
 
@@ -1446,6 +1641,55 @@ async fn agente_real_operador_no_lee_video_y_revocacion() {
         "sin TerminateProcess"
     );
     assert_eq!(count(&h.audit_lines(), "credential_revoked"), 1);
+}
+
+/// Desconexion normal del operador: el agente real (y con el la barra) termina en menos de 1 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agente_real_desconexion_del_operador_termina_en_menos_de_un_segundo() {
+    let mut h = start().await;
+    let (mut op, mut ra) = real_session(&mut h, 8 * 1024, true).await;
+    let at = Instant::now();
+    op.send(&ClientToHostMessage::Disconnect {
+        reason: DisconnectReason::UserRequested,
+    })
+    .await;
+    let exit = timeout(Duration::from_secs(1), &mut ra.task)
+        .await
+        .expect("el agente no salio en 1 s")
+        .unwrap();
+    println!("agente real fuera a los {:?}", at.elapsed());
+    assert_eq!(exit, agent::AgentExit::Stopped);
+    assert!(!ra.gate.is_active());
+    h.wait_registered().await;
+    assert!(
+        !ra.terminated.load(Ordering::SeqCst),
+        "sin TerminateProcess"
+    );
+    assert_eq!(count(&h.audit_lines(), "operator_disconnected"), 1);
+}
+
+/// El silencio cuenta desde el inicio de la sesion, no desde la autenticacion: un agente que tarda
+/// en arrancar mas que el plazo no la termina antes de tiempo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agente_real_que_tarda_en_arrancar_no_consume_el_plazo_de_silencio() {
+    let mut h = start_with(TEST_SILENCE).await;
+    let mut op = h.operator(&h.key.clone(), PW).await;
+    let conn = timeout(STEP, h.agents.recv()).await.unwrap().unwrap();
+    tokio::time::sleep(TEST_SILENCE + Duration::from_millis(500)).await;
+    let before = Instant::now();
+    let mut ra = spawn_real_agent(conn, 8 * 1024);
+    assert!(matches!(
+        op.ctl().await,
+        HostToClientMessage::DisplayTopologyChanged { .. }
+    ));
+    let exit = timeout(SILENCE_BOUND, &mut ra.task)
+        .await
+        .expect("la sesion no termino por silencio")
+        .unwrap();
+    let ended = before.elapsed();
+    println!("plazo {TEST_SILENCE:?}: agente real fuera a los {ended:?}");
+    assert_eq!(exit, agent::AgentExit::Stopped);
+    assert!(ended >= TEST_SILENCE, "termino antes del plazo: {ended:?}");
 }
 
 /// Kill-switch con el video atascado: auditado como `local_kill_switch` y con

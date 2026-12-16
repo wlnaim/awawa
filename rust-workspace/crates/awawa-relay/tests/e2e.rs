@@ -28,20 +28,23 @@ use awawa_protocol::unattended::{
 use awawa_protocol::unattended_channel::{SigningKey, VerifyingKey};
 use awawa_protocol::{
     ApprovedActiveSession, ButtonState, ClientToHostMessage, ConsentError, DesktopSessionMonitor,
-    HostToClientMessage, InputDesktopKind, KeyState, MonitorDescriptor, MouseButton,
-    OperatorConnectionRequest, RemoteInputCommand, ScopedCapabilities, ServiceAuthOutcome,
-    ServiceAwaitingPassword, ServicePakeOutcome, SessionId, SessionRevocation, UnattendedHello,
-    UnattendedPakeConfirm, UnattendedVerdict, VideoCodec, VideoPacketHeader, WaitingForRequest,
-    decode_message, encode_message,
+    HostAuthReply, HostToClientMessage, InputDesktopKind, KeyState, MonitorDescriptor, MouseButton,
+    OperatorConnectionRequest, OperatorHandshake, PakeHelloReply, RemoteInputCommand,
+    ScopedCapabilities, SecureChannel, ServiceAuthOutcome, ServiceAwaitingPassword,
+    ServicePakeOutcome, SessionId, SessionRevocation, UnattendedHello, UnattendedPakeConfirm,
+    UnattendedVerdict, VideoCodec, VideoPacketHeader, WaitingForRequest, decode_message,
+    encode_message,
 };
 use awawa_relay::{
     RelayAuthVerifier, RelayClient, RelayConfig, RelayCredential, RelayIdentity, RelayServer,
+    RelayedStream,
 };
 use tokio::runtime::Runtime;
 
 use gate::{InputSink, SessionGate};
 use host_net::{
-    HostNet, HostNetConfig, NetEvent as HostEvent, SourceError, SourcePacket, VideoSource,
+    HEARTBEAT_TICK, HostNet, HostNetConfig, NetEvent as HostEvent, OPERATOR_SILENCE_LIMIT,
+    SourceError, SourcePacket, VideoSource,
 };
 use operator_net::{
     NetEvent as OpEvent, OperatorAuthMode, OperatorNet, OperatorNetConfig, VideoSink,
@@ -234,6 +237,10 @@ struct Host {
 }
 
 fn start_host(relay: &Relay) -> Host {
+    start_host_with(relay, OPERATOR_SILENCE_LIMIT)
+}
+
+fn start_host_with(relay: &Relay, operator_silence: Duration) -> Host {
     let log = SharedLog::default();
     let gate = SessionGate::new(Box::new(SimInput(log.clone())));
     let secure_desktop = Arc::new(AtomicBool::new(false));
@@ -259,6 +266,7 @@ fn start_host(relay: &Relay) -> Host {
             }) as Box<dyn VideoSource>)
         }),
         keyboard_blocked: Arc::new(move || blocked.load(Ordering::SeqCst)),
+        operator_silence,
         wake: Arc::new(|| {}),
     })
     .unwrap();
@@ -289,6 +297,15 @@ fn start_operator_with(
     start_operator_mode(relay, relay.cred.clone(), id, password, mode)
 }
 
+fn operator_request(id: SessionId) -> OperatorConnectionRequest {
+    OperatorConnectionRequest {
+        target_session_id: id,
+        operator_display_name: "Operador E2E".to_string(),
+        operator_ed25519_fingerprint: [7; 8],
+        requested_capabilities: ScopedCapabilities::FULL_DESKTOP_AND_PERIPHERALS,
+    }
+}
+
 fn start_operator_mode(
     relay: &Relay,
     credential: RelayCredential,
@@ -300,12 +317,7 @@ fn start_operator_mode(
     let net = OperatorNet::start(OperatorNetConfig {
         relay_addr: relay.addr,
         credential,
-        request: OperatorConnectionRequest {
-            target_session_id: id,
-            operator_display_name: "Operador E2E".to_string(),
-            operator_ed25519_fingerprint: [7; 8],
-            requested_capabilities: ScopedCapabilities::FULL_DESKTOP_AND_PERIPHERALS,
-        },
+        request: operator_request(id),
         mode,
         password: Box::new(Box::new(password.to_string())),
         sink: Box::new(SimSink(log.clone())),
@@ -801,6 +813,335 @@ fn persistent_capture_failure_revokes_the_session_with_a_reason() {
     assert!(reason.contains("Captura no disponible"), "{reason}");
     assert!(!host.gate.is_active(), "entrada deshabilitada");
     assert!(host.gate.take_revocation().is_some());
+}
+
+/// Desconectar y soltar enseguida (lo que hace la ventana del operador): el host revoca en menos de
+/// 1 s, siempre. El aviso compite con el apagado del runtime, de ahi las repeticiones.
+#[test]
+fn disconnect_and_drop_revokes_the_host_within_a_second_every_time() {
+    let mut slowest = Duration::ZERO;
+    for i in 0..40 {
+        let relay = start_relay();
+        let host = start_host(&relay);
+        let (op, _op_log) = approved_session(&relay, &host);
+        let started = Instant::now();
+        op.disconnect();
+        drop(op);
+        while host.gate.is_active() {
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "repeticion {i}: el host sigue en sesion tras {:?}",
+                started.elapsed()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        slowest = slowest.max(started.elapsed());
+    }
+    println!("40 desconexiones; la mas lenta: {slowest:?}");
+}
+
+/// Con la sesion establecida y el relay caido, soltar el operador espera 1 s como maximo.
+#[test]
+fn dropping_an_established_session_with_a_dead_relay_waits_one_second_at_most() {
+    let relay = start_relay();
+    let host = start_host(&relay);
+    let (op, _op_log) = approved_session(&relay, &host);
+    drop(relay);
+    let started = Instant::now();
+    op.disconnect();
+    drop(op);
+    let blocked = started.elapsed();
+    println!("relay caido: {blocked:?}");
+    assert!(blocked < Duration::from_millis(1150), "{blocked:?}");
+}
+
+/// Lo maximo que cancelar una conexion en curso puede detener la ventana del operador.
+const CANCEL_BOUND: Duration = Duration::from_millis(150);
+
+/// Cancela como la ventana (orden y soltar enseguida) y devuelve cuanto la detuvo.
+fn cancel(op: OperatorNet) -> Duration {
+    let started = Instant::now();
+    op.disconnect();
+    drop(op);
+    started.elapsed()
+}
+
+/// Cancelar con un relay que no responde no detiene la ventana, con entrada en cola o sin ella, y
+/// no emite `Disconnected`.
+#[test]
+fn cancelling_against_a_silent_relay_does_not_block() {
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let relay = Relay {
+        runtime: Runtime::new().unwrap(),
+        addr: silent.local_addr().unwrap(),
+        cred: RelayCredential::for_tests(E2E_RELAY_PW),
+    };
+    let id = SessionId::parse("654-321-987").unwrap();
+    for i in 0..5 {
+        let (op, _log) = start_operator(&relay, id, "x");
+        std::thread::sleep(Duration::from_millis(200));
+        op.send_input(RemoteInputCommand::MoveCursor {
+            norm_x: 1,
+            norm_y: 1,
+        });
+        let blocked = cancel(op);
+        println!("relay mudo, intento {i}: {blocked:?}");
+        assert!(blocked < CANCEL_BOUND, "intento {i}: {blocked:?}");
+    }
+
+    let (op, _log) = start_operator(&relay, id, "x");
+    std::thread::sleep(Duration::from_millis(200));
+    op.disconnect();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(op.poll_event(), None, "cancelar no emite eventos");
+}
+
+/// Contrasena que avisa cuando se suelta (en produccion, cuando se borra).
+struct TrackedPassword(String, Arc<AtomicBool>);
+
+impl std::ops::Deref for TrackedPassword {
+    type Target = String;
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl Drop for TrackedPassword {
+    fn drop(&mut self) {
+        self.1.store(true, Ordering::SeqCst);
+    }
+}
+
+/// KDF lento que avisa cuando empieza.
+struct SlowKdf(std::sync::mpsc::Sender<()>);
+
+impl PasswordKdf for SlowKdf {
+    fn derive(
+        &self,
+        pw: &[u8],
+        salt: &[u8; 16],
+        params: VerifierKdfParams,
+        out: &mut [u8; 32],
+    ) -> Result<(), KdfError> {
+        let _ = self.0.send(());
+        std::thread::sleep(Duration::from_millis(800));
+        E2eFakeKdf.derive(pw, salt, params, out)
+    }
+}
+
+/// Cancelar con el KDF en curso tampoco espera a que termine; la contrasena se suelta igual.
+#[test]
+fn cancelling_during_the_kdf_does_not_block_and_still_drops_the_password() {
+    let relay = start_relay();
+    let (_service, id) = start_fake_v2_service(&relay, UNATTENDED_PASSWORD, 1);
+    let wiped = Arc::new(AtomicBool::new(false));
+    let (kdf_tx, kdf_started) = std::sync::mpsc::channel();
+    let op = OperatorNet::start(OperatorNetConfig {
+        relay_addr: relay.addr,
+        credential: relay.cred.clone(),
+        request: operator_request(id),
+        mode: OperatorAuthMode::UnattendedV2 {
+            kdf: Box::new(SlowKdf(kdf_tx)),
+        },
+        password: Box::new(TrackedPassword(
+            UNATTENDED_PASSWORD.to_string(),
+            wiped.clone(),
+        )),
+        sink: Box::new(SimSink(SharedLog::default())),
+        wake: Arc::new(|| {}),
+    });
+    kdf_started.recv_timeout(WAIT).expect("el KDF no empezo");
+    let blocked = cancel(op);
+    println!("KDF en curso: {blocked:?}");
+    assert!(blocked < CANCEL_BOUND, "{blocked:?}");
+    wait_until(|| wiped.load(Ordering::SeqCst), "contrasena soltada");
+}
+
+/// Cancelar a mitad del handshake avisa al otro extremo con el cierre QUIC, sin esperar a los 30 s
+/// de inactividad del relay.
+#[test]
+fn cancelling_during_the_handshake_closes_the_host_side_at_once() {
+    let relay = start_relay();
+    let id = SessionId::parse("654-321-987").unwrap();
+    let (addr, cred) = (relay.addr, relay.cred.clone());
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (hello_tx, hello_rx) = std::sync::mpsc::channel();
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    relay.runtime.spawn(async move {
+        let client = RelayClient::new(addr, cred).unwrap();
+        let registration = client.register_host(id).await.unwrap();
+        ready_tx.send(()).unwrap();
+        let mut stream = registration.wait_for_operator().await.unwrap();
+        // Host mudo: recibe el hello y no contesta; despues solo ve el cierre.
+        stream.recv_frame().await.unwrap();
+        hello_tx.send(()).unwrap();
+        assert!(stream.recv_frame().await.is_err());
+        closed_tx.send(()).unwrap();
+    });
+    ready_rx.recv_timeout(WAIT).unwrap();
+    let (op, _log) = start_operator(&relay, id, "x");
+    hello_rx.recv_timeout(WAIT).unwrap();
+    let blocked = cancel(op);
+    println!("handshake a medias: {blocked:?}");
+    assert!(blocked < CANCEL_BOUND, "{blocked:?}");
+    closed_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("el host no vio el cierre en 1 s");
+}
+
+/// Operador de prueba hecho con las piezas del protocolo: solo envia lo que la prueba le pide (el
+/// `OperatorNet` real envia un `Ping` por segundo).
+struct ScriptedOperator {
+    _client: RelayClient,
+    stream: RelayedStream,
+    channel: SecureChannel,
+    seq: u64,
+}
+
+impl ScriptedOperator {
+    /// Recorre el handshake bajo demanda contra el host.
+    async fn connect(
+        addr: SocketAddr,
+        cred: RelayCredential,
+        id: SessionId,
+        password: &str,
+    ) -> Self {
+        let client = RelayClient::new(addr, cred).unwrap();
+        let mut stream = client.connect_operator(id).await.unwrap();
+        let (handshake, hello) = OperatorHandshake::start(&operator_request(id), password).unwrap();
+        stream
+            .send_frame(&encode_message(&hello).unwrap())
+            .await
+            .unwrap();
+        let reply: PakeHelloReply = decode_message(&stream.recv_frame().await.unwrap()).unwrap();
+        let (verdict, confirm) = handshake.handle_hello_reply(&reply).unwrap();
+        stream
+            .send_frame(&encode_message(&confirm).unwrap())
+            .await
+            .unwrap();
+        let reply: HostAuthReply = decode_message(&stream.recv_frame().await.unwrap()).unwrap();
+        let session = verdict.finish(&reply).unwrap();
+        Self {
+            _client: client,
+            stream,
+            channel: session.channel,
+            seq: 0,
+        }
+    }
+
+    /// Espera el primer mensaje del host que cumpla `pick`.
+    async fn wait(&mut self, pick: impl Fn(&HostToClientMessage) -> bool) {
+        loop {
+            let record = tokio::time::timeout(WAIT, self.stream.recv_frame())
+                .await
+                .expect("el host no envio el mensaje esperado")
+                .unwrap();
+            let plain = self.channel.open(&record).unwrap();
+            if pick(&decode_message(&plain).unwrap()) {
+                return;
+            }
+        }
+    }
+
+    /// Envia un `Ping` y espera su `Pong`.
+    async fn ping(&mut self) {
+        self.seq += 1;
+        let ping = ClientToHostMessage::Ping {
+            seq: self.seq,
+            client_mono_us: 0,
+        };
+        let record = self.channel.seal(&encode_message(&ping).unwrap()).unwrap();
+        self.stream.send_frame(&record).await.unwrap();
+        self.wait(|m| matches!(m, HostToClientMessage::Pong { .. }))
+            .await;
+    }
+}
+
+const TEST_SILENCE: Duration = Duration::from_millis(1500);
+/// Margen del planificador sobre el plazo y el periodo de revision.
+const SILENCE_MARGIN: Duration = Duration::from_millis(500);
+
+/// Empareja un `ScriptedOperator` con el host y espera `pending_for` antes de aprobar. Devuelve el
+/// operador ya aprobado y el instante previo a la aprobacion.
+fn scripted_session(
+    relay: &Relay,
+    host: &Host,
+    pending_for: Duration,
+) -> (ScriptedOperator, Instant) {
+    let waiting = WaitingForRequest::start_client_reception().unwrap();
+    let (id, password) = (waiting.session_id(), waiting.display_password());
+    host.net.set_session_id(id);
+    wait_host(host, registered);
+    let (addr, cred) = (relay.addr, relay.cred.clone());
+    let operator = relay
+        .runtime
+        .spawn(async move { ScriptedOperator::connect(addr, cred, id, &password).await });
+    let HostEvent::OperatorHello { auth, .. } = wait_host(host, |e| {
+        matches!(e, HostEvent::OperatorHello { .. }).then_some(e)
+    }) else {
+        unreachable!()
+    };
+    let pending = auth.authenticate(waiting).unwrap().unwrap();
+    let mut op = relay.runtime.block_on(operator).unwrap();
+    std::thread::sleep(pending_for);
+    let session = pending
+        .approve_locally(Instant::now() + Duration::from_millis(1600), None)
+        .unwrap();
+    let approved_at = Instant::now();
+    host.gate.activate(session, approved_at);
+    relay.runtime.block_on(
+        op.wait(|m| matches!(m, HostToClientMessage::ApprovalResult { granted: true, .. })),
+    );
+    (op, approved_at)
+}
+
+/// Comprueba que el host termina por silencio ni antes del plazo (contado desde `before`) ni despues
+/// del plazo, el periodo de revision y el margen (contados desde `after`).
+fn assert_ends_by_silence(host: &Host, before: Instant, after: Instant) {
+    let latest = TEST_SILENCE + HEARTBEAT_TICK + SILENCE_MARGIN;
+    while host.gate.is_active() {
+        assert!(after.elapsed() < latest, "sigue tras {:?}", after.elapsed());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let ended = before.elapsed();
+    println!("plazo {TEST_SILENCE:?}: termino a los {ended:?}");
+    assert!(ended >= TEST_SILENCE, "termino antes del plazo: {ended:?}");
+    wait_host(host, |e| matches!(e, HostEvent::OperatorGone).then_some(e));
+    // Si la captura tiene el candado, la revocacion se registra en cuanto lo suelta.
+    wait_until(
+        || {
+            host.gate
+                .take_revocation()
+                .is_some_and(|r| r.reason == "Operador desconectado")
+        },
+        "revocacion como operador desconectado",
+    );
+}
+
+/// El conteo empieza al conceder: la espera de la aprobacion (mayor que el plazo) no cuenta.
+#[test]
+fn an_operator_silent_since_the_approval_is_dropped_after_the_limit() {
+    let relay = start_relay();
+    let host = start_host_with(&relay, TEST_SILENCE);
+    let (_op, approved_at) =
+        scripted_session(&relay, &host, TEST_SILENCE + Duration::from_millis(500));
+    assert_ends_by_silence(&host, approved_at, Instant::now());
+}
+
+/// Con `Ping` la sesion sigue mas alla del plazo; al callar termina contando desde el ultimo.
+#[test]
+fn pings_keep_the_session_until_the_operator_goes_silent() {
+    let relay = start_relay();
+    let host = start_host_with(&relay, TEST_SILENCE);
+    let (mut op, approved_at) = scripted_session(&relay, &host, Duration::ZERO);
+    let mut last_ping = approved_at;
+    while approved_at.elapsed() < TEST_SILENCE * 3 {
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(host.gate.is_active(), "con Ping la sesion debe seguir");
+        last_ping = Instant::now();
+        relay.runtime.block_on(op.ping());
+    }
+    assert_ends_by_silence(&host, last_ping, Instant::now());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1342,6 +1683,7 @@ fn wrong_relay_credential_is_rejected_on_host_and_operator() {
         gate,
         video: Arc::new(|| Err("no video".to_string())),
         keyboard_blocked: Arc::new(|| false),
+        operator_silence: OPERATOR_SILENCE_LIMIT,
         wake: Arc::new(|| {}),
     })
     .unwrap();
