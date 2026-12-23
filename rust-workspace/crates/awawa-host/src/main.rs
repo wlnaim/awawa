@@ -53,6 +53,13 @@ use crate::gate::SessionGate;
 use crate::net::{HostNet, HostNetConfig, OPERATOR_SILENCE_LIMIT, VideoSource, VideoSourceFactory};
 use crate::transport::{DisconnectedTransport, HostTransport, RelayTransport};
 
+// Vulkan fuera del binario: su driver puede terminar el proceso al enumerar adaptadores.
+const _: () = {
+    let compiled = wgpu::Instance::enabled_backend_features();
+    assert!(!compiled.contains(wgpu::Backends::VULKAN));
+    assert!(compiled.contains(wgpu::Backends::DX12));
+};
+
 const USAGE: &str = "Uso: awawa-host --relay <host:puerto> --relay-secret <archivo>";
 
 /// Argumentos de linea de comandos ya separados (sin resolver ni leer archivos).

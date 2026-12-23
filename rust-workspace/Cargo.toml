@@ -13,7 +13,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -47,8 +47,9 @@ windows = "=0.62.2"
 # Compresion
 zstd = "=0.14.3"
 # GUI
-eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "glow", "default_fonts", "accesskit"] }
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu_no_default_features", "glow", "default_fonts", "accesskit"] }
 egui = "=0.37.0"
+wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "parking_lot"] }
 embed-resource = "=3.0.12"
 # Observabilidad
 tracing = "=0.1.44"

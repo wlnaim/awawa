@@ -339,7 +339,7 @@ fn run_gui() -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    // Primera instruccion: las cargas dinamicas (wgpu: d3d12, dxgi, d3dcompiler_47, vulkan-1...) y las
+    // Primera instruccion: las cargas dinamicas (wgpu: d3d12, dxgi, d3dcompiler_47...) y las
     // diferidas de build.rs (shell32, opengl32, user32...) solo buscan en System32, nunca en la carpeta
     // del Setup. Ninguna funcion de una DLL diferida debe llamarse antes de esta linea.
     win32::restrict_dll_search_to_system32();

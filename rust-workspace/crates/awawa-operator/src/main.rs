@@ -44,6 +44,13 @@ use awawa_relay::{RelayCredential, read_secret_file};
 use relay_transport::RelayTransport;
 use transport::{OperatorTransport, TransportFactory};
 
+// Vulkan fuera del binario: su driver puede terminar el proceso al enumerar adaptadores.
+const _: () = {
+    let compiled = eframe::wgpu::Instance::enabled_backend_features();
+    assert!(!compiled.contains(eframe::wgpu::Backends::VULKAN));
+    assert!(compiled.contains(eframe::wgpu::Backends::DX12));
+};
+
 const USAGE: &str =
     "Uso: awawa-operator --relay <host:puerto> --relay-secret <archivo> [--host-key <archivo>]";
 
@@ -152,49 +159,115 @@ fn main() -> ExitCode {
     }
 }
 
+/// Fallo de la interfaz grafica.
+#[derive(Debug)]
+enum GuiFailure {
+    /// Ni wgpu ni OpenGL llegaron a crear la aplicacion (no hay adaptador grafico utilizable).
+    Init { wgpu: String, glow: String },
+    /// Fallo con la aplicacion ya creada en alguno de los intentos: no se reintenta.
+    Runtime(eframe::Error),
+}
+
+impl std::fmt::Display for GuiFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Init { wgpu, glow } => f.write_str(&init_cause_text(wgpu, glow)),
+            Self::Runtime(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Texto de causa de un fallo de inicializacion: la causa mas reciente (OpenGL) primero, porque
+/// `awawa_diag` trunca el campo de error.
+fn init_cause_text(wgpu: &str, glow: &str) -> String {
+    format!("OpenGL: {glow}; wgpu: {wgpu}")
+}
+
+/// Resultado de un intento de `eframe::run_native`, reducido a lo que decide el reintento.
+#[derive(Debug)]
+enum Attempt {
+    Done,
+    /// Fallo antes de crear la aplicacion (texto de la causa).
+    Init(String),
+    /// Fallo con la aplicacion ya creada.
+    Runtime(eframe::Error),
+}
+
+/// Clasifica el resultado de `run_native`: cualquier error con la aplicacion ya creada es de
+/// ejecucion; antes de crearla es de inicializacion y habilita el reintento.
+fn classify(result: eframe::Result, created: bool) -> Attempt {
+    match result {
+        Ok(()) => Attempt::Done,
+        Err(e) if created => Attempt::Runtime(e),
+        Err(e) => Attempt::Init(e.to_string()),
+    }
+}
+
+/// Cadena de intentos: wgpu primero; OpenGL solo si wgpu fallo sin crear la aplicacion.
+fn run_chain(mut attempt: impl FnMut(eframe::Renderer) -> Attempt) -> Result<(), GuiFailure> {
+    let wgpu = match attempt(eframe::Renderer::Wgpu) {
+        Attempt::Done => return Ok(()),
+        Attempt::Runtime(e) => return Err(GuiFailure::Runtime(e)),
+        Attempt::Init(cause) => cause,
+    };
+    match attempt(eframe::Renderer::Glow) {
+        Attempt::Done => Ok(()),
+        Attempt::Runtime(e) => Err(GuiFailure::Runtime(e)),
+        Attempt::Init(glow) => Err(GuiFailure::Init { wgpu, glow }),
+    }
+}
+
 fn run_ui(
     relay_addr: SocketAddr,
     credential: RelayCredential,
     host_key: Option<VerifyingKey>,
-) -> eframe::Result {
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        // Ctrl+C/V/X, Ctrl+Insert, Shift+Insert y Shift+Supr deben llegar al visor como teclas
-        // fisicas; el formulario obtiene copiar/pegar con `RequestCopy/Paste` (ver `app.rs`).
-        clipboard_shortcuts: false,
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Awawa - Agente de Soporte")
-            .with_icon(splash::window_icon())
-            .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([640.0, 420.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "awawa-operator",
-        options,
-        Box::new(move |cc| {
-            let fingerprint = host_key.as_ref().map(form::host_key_fingerprint);
-            let factory: TransportFactory = Box::new(move |params, ctx| {
-                Box::new(RelayTransport::spawn(
-                    relay_addr,
-                    credential.clone(),
-                    host_key,
-                    params,
-                    ctx,
-                )) as Box<dyn OperatorTransport>
-            });
-            let mut app = app::OperatorApp::new(cc.egui_ctx.clone(), factory)
-                .with_host_key_fingerprint(fingerprint)
-                .with_splash();
-            if let Some(path) = stations::StationBook::default_path() {
-                app = app.with_station_book_path(path);
-            }
-            // La ventana y el motor grafico ya existen; todavia no hay ninguna sesion.
-            awawa_diag::stage(awawa_diag::Stage::UiReady);
-            awawa_diag::recapture_modules();
-            Ok(Box::new(app))
-        }),
-    )
+) -> Result<(), GuiFailure> {
+    run_chain(|renderer| {
+        let options = eframe::NativeOptions {
+            renderer,
+            // Ctrl+C/V/X, Ctrl+Insert, Shift+Insert y Shift+Supr deben llegar al visor como teclas
+            // fisicas; el formulario obtiene copiar/pegar con `RequestCopy/Paste` (ver `app.rs`).
+            clipboard_shortcuts: false,
+            viewport: egui::ViewportBuilder::default()
+                .with_title("Awawa - Agente de Soporte")
+                .with_icon(splash::window_icon())
+                .with_inner_size([1100.0, 720.0])
+                .with_min_inner_size([640.0, 420.0]),
+            ..Default::default()
+        };
+        // Se marca al entrar en el creador: desde ahi el fallo ya no es de inicializacion.
+        let created = std::cell::Cell::new(false);
+        let result = eframe::run_native(
+            "awawa-operator",
+            options,
+            Box::new(|cc| {
+                created.set(true);
+                let fingerprint = host_key.as_ref().map(form::host_key_fingerprint);
+                // Cada intento usa su propia copia: la fabrica de transportes la consume.
+                let credential = credential.clone();
+                let factory: TransportFactory = Box::new(move |params, ctx| {
+                    Box::new(RelayTransport::spawn(
+                        relay_addr,
+                        credential.clone(),
+                        host_key,
+                        params,
+                        ctx,
+                    )) as Box<dyn OperatorTransport>
+                });
+                let mut app = app::OperatorApp::new(cc.egui_ctx.clone(), factory)
+                    .with_host_key_fingerprint(fingerprint)
+                    .with_splash();
+                if let Some(path) = stations::StationBook::default_path() {
+                    app = app.with_station_book_path(path);
+                }
+                // La ventana y el motor grafico ya existen; todavia no hay ninguna sesion.
+                awawa_diag::stage(awawa_diag::Stage::UiReady);
+                awawa_diag::recapture_modules();
+                Ok(Box::new(app))
+            }),
+        );
+        classify(result, created.get())
+    })
 }
 
 #[cfg(test)]
@@ -293,6 +366,105 @@ mod tests {
         for p in [good, short, long, off_curve] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    fn error_de_creacion(texto: &str) -> eframe::Error {
+        eframe::Error::AppCreation(texto.into())
+    }
+
+    #[test]
+    fn el_fallo_antes_de_crear_la_app_es_de_inicializacion() {
+        let intento = classify(Err(error_de_creacion("sin adaptador")), false);
+        assert!(matches!(intento, Attempt::Init(texto) if texto.contains("sin adaptador")));
+    }
+
+    #[test]
+    fn el_fallo_con_la_app_creada_es_de_ejecucion() {
+        let intento = classify(Err(error_de_creacion("se cayo")), true);
+        assert!(matches!(intento, Attempt::Runtime(_)));
+    }
+
+    #[test]
+    fn un_resultado_ok_termina_el_intento() {
+        assert!(matches!(classify(Ok(()), true), Attempt::Done));
+        assert!(matches!(classify(Ok(()), false), Attempt::Done));
+    }
+
+    #[test]
+    fn con_wgpu_correcto_no_se_intenta_glow() {
+        let mut usados = Vec::new();
+        let resultado = run_chain(|renderer| {
+            usados.push(renderer);
+            Attempt::Done
+        });
+        assert!(resultado.is_ok());
+        assert_eq!(usados, [eframe::Renderer::Wgpu]);
+    }
+
+    #[test]
+    fn si_wgpu_falla_al_iniciar_se_intenta_glow() {
+        let mut usados = Vec::new();
+        let resultado = run_chain(|renderer| {
+            usados.push(renderer);
+            match renderer {
+                eframe::Renderer::Wgpu => Attempt::Init("sin adaptador".into()),
+                eframe::Renderer::Glow => Attempt::Done,
+            }
+        });
+        assert!(resultado.is_ok());
+        assert_eq!(usados, [eframe::Renderer::Wgpu, eframe::Renderer::Glow]);
+    }
+
+    #[test]
+    fn si_wgpu_falla_con_la_app_creada_no_se_intenta_glow() {
+        let mut usados = Vec::new();
+        let resultado = run_chain(|renderer| {
+            usados.push(renderer);
+            Attempt::Runtime(error_de_creacion("se cayo"))
+        });
+        assert!(matches!(resultado, Err(GuiFailure::Runtime(_))));
+        assert_eq!(usados, [eframe::Renderer::Wgpu]);
+    }
+
+    #[test]
+    fn si_glow_falla_con_la_app_creada_es_de_ejecucion() {
+        let resultado = run_chain(|renderer| match renderer {
+            eframe::Renderer::Wgpu => Attempt::Init("sin adaptador".into()),
+            eframe::Renderer::Glow => Attempt::Runtime(error_de_creacion("se cayo")),
+        });
+        assert!(matches!(resultado, Err(GuiFailure::Runtime(_))));
+    }
+
+    #[test]
+    fn si_ambos_fallan_al_iniciar_se_reportan_las_dos_causas() {
+        let resultado = run_chain(|renderer| match renderer {
+            eframe::Renderer::Wgpu => Attempt::Init("sin adaptador wgpu".into()),
+            eframe::Renderer::Glow => Attempt::Init("sin OpenGL".into()),
+        });
+        match resultado {
+            Err(GuiFailure::Init { wgpu, glow }) => {
+                assert_eq!(wgpu, "sin adaptador wgpu");
+                assert_eq!(glow, "sin OpenGL");
+            }
+            otro => panic!("resultado inesperado: {otro:?}"),
+        }
+    }
+
+    #[test]
+    fn el_texto_de_causa_combinado_pone_la_mas_reciente_primero() {
+        let texto = GuiFailure::Init {
+            wgpu: "sin adaptador wgpu".into(),
+            glow: "sin OpenGL".into(),
+        }
+        .to_string();
+        assert_eq!(texto, "OpenGL: sin OpenGL; wgpu: sin adaptador wgpu");
+    }
+
+    #[test]
+    fn el_texto_de_un_fallo_de_ejecucion_es_el_del_error() {
+        let error = error_de_creacion("se cayo");
+        let esperado = error.to_string();
+        assert_eq!(GuiFailure::Runtime(error).to_string(), esperado);
     }
 
     #[test]

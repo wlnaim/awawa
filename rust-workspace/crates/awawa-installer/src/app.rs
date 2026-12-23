@@ -25,6 +25,13 @@ use crate::splash::{self, Splash};
 use crate::system::{Outcome, PlanError, Secrets, run_plan};
 use crate::{ipv4, payload};
 
+// Vulkan fuera del binario: su driver puede terminar el proceso al enumerar adaptadores.
+const _: () = {
+    let compiled = eframe::wgpu::Instance::enabled_backend_features();
+    assert!(!compiled.contains(eframe::wgpu::Backends::VULKAN));
+    assert!(compiled.contains(eframe::wgpu::Backends::DX12));
+};
+
 pub(crate) const TITLE: &str = "Awawa - Instalador";
 
 /// Aviso de la primera pantalla: el diagnostico remoto envia datos tecnicos (plan 4.8).

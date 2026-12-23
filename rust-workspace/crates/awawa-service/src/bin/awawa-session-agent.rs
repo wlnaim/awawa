@@ -63,6 +63,14 @@ mod banner;
 #[path = "awawa-session-agent/native.rs"]
 mod native;
 
+// Vulkan fuera del binario: su driver puede terminar el proceso al enumerar adaptadores.
+#[cfg(target_os = "windows")]
+const _: () = {
+    let compiled = wgpu::Instance::enabled_backend_features();
+    assert!(!compiled.contains(wgpu::Backends::VULKAN));
+    assert!(compiled.contains(wgpu::Backends::DX12));
+};
+
 /// Fallo de la interfaz: texto de causa para el diagnostico, que reune las causas de todos los
 /// intentos.
 #[cfg(target_os = "windows")]
